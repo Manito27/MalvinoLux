@@ -1,0 +1,46 @@
+from django.urls import include, path
+from rest_framework.routers import DefaultRouter
+
+from .views import (
+    AdminCategoryViewSet,
+    AdminCustomerViewSet,
+    AdminOrderViewSet,
+    AdminPaymentViewSet,
+    AdminProductViewSet,
+    CategoryViewSet,
+    CartItemViewSet,
+    CurrentAccountView,
+    CurrentCartView,
+    CustomerOrderInvoiceView,
+    CustomerOrdersView,
+    CustomerRegistrationView,
+    HealthCheckView,
+    LoginView,
+    LogoutView,
+    PaymentOptionsView,
+    ProductViewSet,
+)
+
+
+router = DefaultRouter()
+router.register('categories', CategoryViewSet, basename='category')
+router.register('products', ProductViewSet, basename='product')
+router.register('cart/items', CartItemViewSet, basename='cart-item')
+router.register('admin/categories', AdminCategoryViewSet, basename='admin-category')
+router.register('admin/products', AdminProductViewSet, basename='admin-product')
+router.register('admin/customers', AdminCustomerViewSet, basename='admin-customer')
+router.register('admin/orders', AdminOrderViewSet, basename='admin-order')
+router.register('admin/payments', AdminPaymentViewSet, basename='admin-payment')
+
+urlpatterns = [
+    path('health/', HealthCheckView.as_view(), name='api-health'),
+    path('auth/register/', CustomerRegistrationView.as_view(), name='customer-register'),
+    path('auth/login/', LoginView.as_view(), name='login'),
+    path('auth/logout/', LogoutView.as_view(), name='logout'),
+    path('auth/me/', CurrentAccountView.as_view(), name='current-account'),
+    path('cart/', CurrentCartView.as_view(), name='current-cart'),
+    path('orders/', CustomerOrdersView.as_view(), name='customer-orders'),
+    path('orders/<int:order_id>/invoice/', CustomerOrderInvoiceView.as_view(), name='customer-order-invoice'),
+    path('payments/options/', PaymentOptionsView.as_view(), name='payment-options'),
+    path('', include(router.urls)),
+]
