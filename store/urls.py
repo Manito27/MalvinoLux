@@ -12,12 +12,13 @@ from .views import (
     CurrentAccountView,
     CurrentCartView,
     CustomerOrderInvoiceView,
-    CustomerOrdersView,
     CustomerRegistrationView,
     HealthCheckView,
     LoginView,
     LogoutView,
     PaymentOptionsView,
+    PaySuiteCustomerOrdersView,
+    PaySuiteWebhookView,
     ProductViewSet,
 )
 
@@ -39,8 +40,9 @@ urlpatterns = [
     path('auth/logout/', LogoutView.as_view(), name='logout'),
     path('auth/me/', CurrentAccountView.as_view(), name='current-account'),
     path('cart/', CurrentCartView.as_view(), name='current-cart'),
-    path('orders/', CustomerOrdersView.as_view(), name='customer-orders'),
+    path('orders/', PaySuiteCustomerOrdersView.as_view(), name='customer-orders'),
     path('orders/<int:order_id>/invoice/', CustomerOrderInvoiceView.as_view(), name='customer-order-invoice'),
     path('payments/options/', PaymentOptionsView.as_view(), name='payment-options'),
+    path('payments/paysuite/webhook/', PaySuiteWebhookView.as_view(), name='paysuite-webhook'),
     path('', include(router.urls)),
 ]

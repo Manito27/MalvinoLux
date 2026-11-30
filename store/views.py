@@ -1,3 +1,4 @@
+import json
 from uuid import uuid4
 
 from django.http import HttpResponse
@@ -9,11 +10,14 @@ from rest_framework.authtoken.models import Token
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.generics import RetrieveAPIView
 from rest_framework.permissions import AllowAny, BasePermission, IsAdminUser, IsAuthenticated
+from rest_framework.renderers import BaseRenderer, JSONRenderer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import GenericViewSet, ReadOnlyModelViewSet
+from rest_framework.decorators import action
 
 from .models import Cart, CartItem, Category, Customer, Order, OrderItem, Payment, Product
+from .paysuite import PAYSUITE_METHODS, PaySuiteError, create_payment_request, is_valid_webhook_signature
 from .receipts import build_payment_invoice
 from .serializers import (
     CartItemSerializer,
@@ -28,6 +32,22 @@ from .serializers import (
     ProductSerializer,
     get_user_role,
 )
+
+
+class PDFRenderer(BaseRenderer):
+    media_type = 'application/pdf'
+    format = 'pdf'
+    charset = None
+    render_style = 'binary'
+
+    def render(self, data, accepted_media_type=None, renderer_context=None):
+        if data is None:
+            return b''
+        if isinstance(data, bytes):
+            return data
+        if isinstance(data, bytearray):
+            return bytes(data)
+        return json.dumps(data, ensure_ascii=False).encode('utf-8')
 
 
 class IsStoreCustomer(BasePermission):
@@ -83,6 +103,8 @@ class PaymentOptionsView(APIView):
         return Response({
             'phone_transfer_number': settings.STORE_PAYMENT_PHONE,
             'test_mode': settings.PAYMENTS_TEST_MODE,
+            'paysuite_enabled': bool(settings.PAYSUITE_API_TOKEN),
+            'methods': [Payment.Method.MPESA, Payment.Method.EMOLA, Payment.Method.CREDIT_CARD, Payment.Method.CASH],
         })
 
 
@@ -155,9 +177,25 @@ class AdminPaymentViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = Payment.objects.select_related('order__customer__user').all()
     serializer_class = PaymentSerializer
     permission_classes = [IsAdminUser]
-    http_method_names = ('get', 'head', 'options')
+    http_method_names = ('get', 'post', 'head', 'options')
     search_fields = ('reference', 'order__order_number', 'order__customer__name')
     ordering_fields = ('created_at', 'amount', 'status')
+
+    @action(detail=True, methods=['post'], url_path='approve-cash')
+    def approve_cash(self, request, pk=None):
+        payment = self.get_object()
+        if payment.method != Payment.Method.CASH:
+            raise ValidationError({'detail': 'Apenas pagamentos em dinheiro podem ser aprovados manualmente.'})
+        if payment.status != Payment.Status.PENDING:
+            raise ValidationError({'detail': 'Este pagamento já não está pendente.'})
+
+        payment.status = Payment.Status.CONFIRMED
+        payment.paid_at = timezone.now()
+        payment.save(update_fields=('status', 'paid_at', 'updated_at'))
+        if payment.order.status == Order.Status.PENDING:
+            payment.order.status = Order.Status.PROCESSING
+            payment.order.save(update_fields=('status', 'updated_at'))
+        return Response(PaymentSerializer(payment).data)
 
 
 class CustomerRegistrationView(APIView):
@@ -342,8 +380,144 @@ class CustomerOrdersView(APIView):
         )
 
 
+class PaySuiteCustomerOrdersView(APIView):
+    permission_classes = [IsAuthenticated, IsStoreCustomer]
+
+    def get(self, request):
+        customer = get_customer(request.user)
+        orders = Order.objects.filter(customer=customer).prefetch_related('items', 'payments').order_by('-created_at')
+        return Response(OrderSerializer(orders, many=True).data)
+
+    def create_order(self, customer, checkout_data):
+        cart = get_active_cart(customer)
+        cart_items = list(
+            CartItem.objects.select_for_update()
+            .filter(cart=cart)
+            .select_related('product')
+        )
+        if not cart_items:
+            raise ValidationError({'detail': 'O saco de compras está vazio.'})
+
+        unavailable = [
+            {'product': item.product.name, 'available': item.product.stock, 'requested': item.quantity}
+            for item in cart_items
+            if item.quantity > item.product.stock or not item.product.is_active
+        ]
+        if unavailable:
+            raise ValidationError({'items': unavailable, 'detail': 'Revê os artigos e o stock no teu saco.'})
+
+        method = checkout_data['method']
+        subtotal = cart.subtotal
+        order = Order.objects.create(
+            customer=customer,
+            order_number=f"ML{timezone.now():%y%m%d}{uuid4().hex[:6].upper()}",
+            status=Order.Status.PENDING,
+            subtotal=subtotal,
+            delivery_fee=0,
+            total=subtotal,
+            notes=checkout_data.get('notes', ''),
+        )
+        OrderItem.objects.bulk_create([
+            OrderItem(
+                order=order,
+                product=item.product,
+                product_name=item.product.name,
+                quantity=item.quantity,
+                unit_price=item.product.price,
+            )
+            for item in cart_items
+        ])
+        payment = Payment.objects.create(
+            order=order,
+            reference=f"ML{uuid4().hex[:18].upper()}",
+            method=method,
+            provider='manual' if method == Payment.Method.CASH else 'paysuite',
+            amount=order.total,
+            status=Payment.Status.PENDING,
+        )
+
+        if method != Payment.Method.CASH:
+            provider_data = create_payment_request(payment, order)
+            payment.provider_payment_id = provider_data['id']
+            payment.checkout_url = provider_data['checkout_url']
+            payment.save(update_fields=('provider_payment_id', 'checkout_url', 'updated_at'))
+
+        cart.status = Cart.Status.CONVERTED
+        cart.save(update_fields=('status', 'updated_at'))
+        return order, payment
+
+    def post(self, request):
+        checkout = OrderCheckoutSerializer(data=request.data)
+        checkout.is_valid(raise_exception=True)
+        method = checkout.validated_data['method']
+        if method != Payment.Method.CASH and method not in PAYSUITE_METHODS:
+            raise ValidationError({'method': 'Escolhe M-Pesa, e-Mola, cartão ou dinheiro físico.'})
+
+        customer = get_customer(request.user)
+        try:
+            with transaction.atomic():
+                order, payment = self.create_order(customer, checkout.validated_data)
+        except PaySuiteError as error:
+            return Response({'detail': str(error)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        order = Order.objects.select_related('customer__user').prefetch_related('items', 'payments').get(pk=order.pk)
+        response_data = OrderSerializer(order).data
+        response_data['checkout_url'] = payment.checkout_url
+        response_data['requires_admin_approval'] = payment.method == Payment.Method.CASH
+        return Response(response_data, status=status.HTTP_201_CREATED)
+
+
+class PaySuiteWebhookView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        signature = request.headers.get('X-Signature', '')
+        if not is_valid_webhook_signature(request.body, signature):
+            return Response({'detail': 'Assinatura inválida.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        try:
+            payload = json.loads(request.body.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return Response({'detail': 'Payload inválido.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        event = payload.get('event')
+        data = payload.get('data') or {}
+        provider_payment_id = str(data.get('id') or '').strip()
+        reference = str(data.get('reference') or '').strip()
+        payment = None
+        if provider_payment_id:
+            payment = Payment.objects.select_related('order').filter(
+                provider='paysuite',
+                provider_payment_id=provider_payment_id,
+            ).first()
+        if payment is None and reference:
+            payment = Payment.objects.select_related('order').filter(provider='paysuite', reference=reference).first()
+        if payment is None:
+            return Response({'status': 'ignored'})
+
+        if event == 'payment.success':
+            payment.status = Payment.Status.CONFIRMED
+            payment.paid_at = timezone.now()
+            payment.failure_reason = ''
+            payment.save(update_fields=('status', 'paid_at', 'failure_reason', 'updated_at'))
+            if payment.order.status == Order.Status.PENDING:
+                payment.order.status = Order.Status.PROCESSING
+                payment.order.save(update_fields=('status', 'updated_at'))
+        elif event == 'payment.failed':
+            payment.status = Payment.Status.FAILED
+            payment.paid_at = None
+            payment.failure_reason = str(
+                data.get('message') or data.get('reason') or data.get('error') or 'Pagamento rejeitado pelo PaySuite.'
+            )[:5000]
+            payment.save(update_fields=('status', 'paid_at', 'failure_reason', 'updated_at'))
+
+        return Response({'status': 'ok'})
+
+
 class CustomerOrderInvoiceView(APIView):
     permission_classes = [IsAuthenticated]
+    renderer_classes = [JSONRenderer, PDFRenderer]
 
     def get(self, request, order_id):
         order = Order.objects.select_related('customer__user').prefetch_related('items').filter(pk=order_id).first()

@@ -261,6 +261,10 @@ class OrderSerializer(serializers.ModelSerializer):
             'reference': payment.reference,
             'method': payment.method,
             'method_label': 'Presencial (dinheiro)' if payment.method == Payment.Method.CASH else payment.get_method_display(),
+            'provider': payment.provider,
+            'provider_payment_id': payment.provider_payment_id,
+            'checkout_url': payment.checkout_url,
+            'failure_reason': payment.failure_reason,
             'amount': payment.amount,
             'currency': payment.currency,
             'status': payment.status,
@@ -282,6 +286,7 @@ class PaymentSerializer(serializers.ModelSerializer):
     status_label = serializers.CharField(source='get_status_display', read_only=True)
     method_label = serializers.SerializerMethodField()
     order_number = serializers.CharField(source='order.order_number', read_only=True)
+    invoice_available = serializers.SerializerMethodField()
 
     class Meta:
         model = Payment
@@ -292,15 +297,32 @@ class PaymentSerializer(serializers.ModelSerializer):
             'order_number',
             'method',
             'method_label',
+            'provider',
+            'provider_payment_id',
+            'checkout_url',
+            'failure_reason',
             'amount',
             'currency',
             'status',
             'status_label',
+            'invoice_available',
             'paid_at',
             'created_at',
             'updated_at',
         )
-        read_only_fields = ('id', 'reference', 'order_number', 'currency', 'paid_at', 'created_at', 'updated_at')
+        read_only_fields = (
+            'id',
+            'reference',
+            'order_number',
+            'currency',
+            'provider',
+            'provider_payment_id',
+            'checkout_url',
+            'failure_reason',
+            'paid_at',
+            'created_at',
+            'updated_at',
+        )
 
     def validate(self, attrs):
         order = attrs.get('order', getattr(self.instance, 'order', None))
@@ -318,6 +340,9 @@ class PaymentSerializer(serializers.ModelSerializer):
         if obj.method == Payment.Method.CASH:
             return 'Presencial (dinheiro)'
         return obj.get_method_display()
+
+    def get_invoice_available(self, obj):
+        return obj.status in (Payment.Status.CONFIRMED, Payment.Status.TEST_PAID) and obj.paid_at is not None
 
     def create(self, validated_data):
         validated_data['reference'] = f"MLP-{uuid4().hex[:12].upper()}"

@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.utils import timezone
 
 from .models import Cart, CartItem, Category, Customer, Order, OrderItem, Payment, Product
 
@@ -63,7 +64,21 @@ class OrderAdmin(admin.ModelAdmin):
 
 @admin.register(Payment)
 class PaymentAdmin(admin.ModelAdmin):
-    list_display = ('reference', 'order', 'method', 'amount', 'currency', 'status', 'paid_at')
+    list_display = ('reference', 'order', 'method', 'provider', 'amount', 'currency', 'status', 'paid_at')
     list_filter = ('method', 'status', 'currency', 'created_at')
     search_fields = ('reference', 'order__order_number', 'order__customer__name')
     readonly_fields = ('currency', 'created_at', 'updated_at')
+    actions = ('approve_cash_payments',)
+
+    @admin.action(description='Aprovar pagamentos em dinheiro selecionados')
+    def approve_cash_payments(self, request, queryset):
+        approved = 0
+        for payment in queryset.filter(method=Payment.Method.CASH, status=Payment.Status.PENDING):
+            payment.status = Payment.Status.CONFIRMED
+            payment.paid_at = timezone.now()
+            payment.save(update_fields=('status', 'paid_at', 'updated_at'))
+            if payment.order.status == Order.Status.PENDING:
+                payment.order.status = Order.Status.PROCESSING
+                payment.order.save(update_fields=('status', 'updated_at'))
+            approved += 1
+        self.message_user(request, f'{approved} pagamento(s) em dinheiro aprovado(s).')

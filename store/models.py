@@ -236,6 +236,9 @@ class OrderItem(models.Model):
 
 class Payment(TimestampedModel):
     class Method(models.TextChoices):
+        MPESA = 'mpesa', 'M-Pesa'
+        EMOLA = 'emola', 'e-Mola'
+        CREDIT_CARD = 'credit_card', 'Cartão bancário'
         BANK_CARD = 'bank_card', 'Cartão bancário'
         BANK_TRANSFER = 'bank_transfer', 'Transferência bancária'
         MOBILE_WALLET = 'mobile_wallet', 'Carteira móvel'
@@ -252,6 +255,10 @@ class Payment(TimestampedModel):
     order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name='payments')
     reference = models.CharField(max_length=64, unique=True)
     method = models.CharField(max_length=20, choices=Method.choices)
+    provider = models.CharField(max_length=20, default='manual')
+    provider_payment_id = models.CharField(max_length=100, blank=True)
+    checkout_url = models.URLField(max_length=1000, blank=True)
+    failure_reason = models.TextField(blank=True)
     amount = models.DecimalField(
         max_digits=12,
         decimal_places=2,

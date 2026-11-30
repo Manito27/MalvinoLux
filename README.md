@@ -75,20 +75,30 @@ Durante o desenvolvimento, o frontend chama `/api/v1` e `/media` no mesmo host. 
 
 O acesso de administrador usa uma conta Django marcada como `is_staff`. Cria essa conta com `python manage.py createsuperuser`; as credenciais de demonstracao antigas do frontend ja nao autenticam.
 
-## Testar transferencia por telefone e factura
+## Pagamentos PaySuite e dinheiro físico
 
-Em desenvolvimento local (`DJANGO_DEBUG=true`), o checkout permite simular uma transferencia por telefone para testar a encomenda e abrir a factura PDF. O pagamento fica com estado `Pago de teste`; a factura indica que nenhum valor foi transferido e nao tem valor fiscal. O modo de teste nao confirma pagamentos reais.
+O checkout aceita M-Pesa, e-Mola e cartão bancário através do PaySuite. O backend cria o pagamento, guarda o `checkout_url` e redireciona o cliente para o checkout seguro. Depois, o PaySuite chama o webhook assinado em `/api/v1/payments/paysuite/webhook/`; só pagamentos confirmados disponibilizam a factura PDF.
 
-Define o numero comercial que deve aparecer ao cliente antes de iniciar o Django:
+Para dinheiro físico, o cliente regista a encomenda como pendente. No painel administrativo, abre `Pagamentos` e clica em `Aprovar dinheiro` depois de receber o valor. A encomenda passa a processamento e a factura fica disponível no histórico do cliente.
 
-```powershell
-$env:STORE_PAYMENT_PHONE = '+258XXXXXXXXX'
-$env:PAYMENTS_TEST_MODE = 'true'
-python manage.py migrate
-python manage.py runserver 127.0.0.1:8000
+No `.env` do backend, configura as credenciais fornecidas pela conta empresarial PaySuite:
+
+```env
+PAYSUITE_API_URL=https://paysuite.tech/api/v1
+PAYSUITE_API_TOKEN=token_do_paysuite
+PAYSUITE_WEBHOOK_SECRET=segredo_do_webhook
+PAYSUITE_WEBHOOK_URL=https://malvinolux.onrender.com/api/v1/payments/paysuite/webhook/
+PAYSUITE_RETURN_URL=https://malvinoluxe.vercel.app/?payment=complete
 ```
 
-Substitui `+258XXXXXXXXX` pelo numero de recebimento da loja. Para desativar a simulacao, define `PAYMENTS_TEST_MODE=false`. Em producao, usa sempre `DJANGO_DEBUG=false`; isso desativa o bypass de teste mesmo que `PAYMENTS_TEST_MODE=true`.
+Depois de instalar as dependências, executa a migração:
+
+```powershell
+python -m pip install -r requirements.txt
+python manage.py migrate
+```
+
+O PaySuite não disponibiliza sandbox; usa uma conta empresarial e testa com cuidado antes de publicar.
 
 ## Abrir noutros dispositivos da rede local
 

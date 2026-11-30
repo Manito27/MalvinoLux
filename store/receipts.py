@@ -47,7 +47,7 @@ def _pdf_document(pages):
             b'<< /Length ' + str(len(stream)).encode('ascii') + b' >>\nstream\n' + stream + b'\nendstream'
         )
         page_id = add_object(
-            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] '
+            f'<< /Type /Page /Parent 1 0 R /MediaBox [0 0 595 842] '
             f'/Resources << /Font << /F1 {font_regular} 0 R /F2 {font_bold} 0 R >> >> '
             f'/Contents {stream_id} 0 R >>'.encode('ascii')
         )
@@ -61,7 +61,7 @@ def _pdf_document(pages):
         + str(len(page_ids)).encode('ascii')
         + b' >>'
     )
-    catalog_id = add_object(b'<< /Type /Catalog /Pages 2 0 R >>')
+    catalog_id = add_object(b'<< /Type /Catalog /Pages 1 0 R >>')
 
     output = bytearray(b'%PDF-1.4\n%\xe2\xe3\xcf\xd3\n')
     offsets = [0]

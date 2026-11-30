@@ -32,8 +32,28 @@ SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', 'django-insecure-dev-only-change-thi
 DEBUG = os.getenv('DJANGO_DEBUG', 'true').lower() == 'true'
 
 # The bypass is restricted to local development and creates a visibly marked test payment.
-PAYMENTS_TEST_MODE = DEBUG and os.getenv('PAYMENTS_TEST_MODE', 'true').lower() == 'true'
+PAYMENTS_TEST_MODE = DEBUG and os.getenv('PAYMENTS_TEST_MODE', 'false').lower() == 'true'
 STORE_PAYMENT_PHONE = os.getenv('STORE_PAYMENT_PHONE', '').strip()
+PAYSUITE_API_URL = os.getenv('PAYSUITE_API_URL', 'https://paysuite.tech/api/v1').strip().rstrip('/')
+PAYSUITE_API_TOKEN = os.getenv('PAYSUITE_API_TOKEN', '').strip()
+PAYSUITE_WEBHOOK_SECRET = os.getenv('PAYSUITE_WEBHOOK_SECRET', '').strip()
+PAYSUITE_WEBHOOK_URL = os.getenv(
+    'PAYSUITE_WEBHOOK_URL',
+    'https://malvinolux.onrender.com/api/v1/payments/paysuite/webhook/',
+).strip()
+PAYSUITE_RETURN_URL = os.getenv(
+    'PAYSUITE_RETURN_URL',
+    'https://malvinoluxe.vercel.app/?payment=complete',
+).strip()
+
+# Render terminates TLS at its proxy and forwards the original protocol.
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SECURE_SSL_REDIRECT = not DEBUG
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+SECURE_HSTS_SECONDS = 31536000 if not DEBUG else 0
+SECURE_HSTS_INCLUDE_SUBDOMAINS = not DEBUG
+SECURE_HSTS_PRELOAD = not DEBUG
 
 def local_network_hosts():
     hosts = {socket.gethostname()}
