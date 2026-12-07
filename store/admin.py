@@ -68,12 +68,15 @@ class PaymentAdmin(admin.ModelAdmin):
     list_filter = ('method', 'status', 'currency', 'created_at')
     search_fields = ('reference', 'order__order_number', 'order__customer__name')
     readonly_fields = ('currency', 'created_at', 'updated_at')
-    actions = ('approve_cash_payments',)
+    actions = ('approve_manual_payments',)
 
-    @admin.action(description='Aprovar pagamentos em dinheiro selecionados')
-    def approve_cash_payments(self, request, queryset):
+    @admin.action(description='Confirmar recebimentos manuais selecionados')
+    def approve_manual_payments(self, request, queryset):
         approved = 0
-        for payment in queryset.filter(method=Payment.Method.CASH, status=Payment.Status.PENDING):
+        for payment in queryset.filter(
+            method__in=(Payment.Method.CASH, Payment.Method.BANK_TRANSFER),
+            status=Payment.Status.PENDING,
+        ):
             payment.status = Payment.Status.CONFIRMED
             payment.paid_at = timezone.now()
             payment.save(update_fields=('status', 'paid_at', 'updated_at'))
@@ -81,4 +84,4 @@ class PaymentAdmin(admin.ModelAdmin):
                 payment.order.status = Order.Status.PROCESSING
                 payment.order.save(update_fields=('status', 'updated_at'))
             approved += 1
-        self.message_user(request, f'{approved} pagamento(s) em dinheiro aprovado(s).')
+        self.message_user(request, f'{approved} pagamento(s) manual(is) confirmado(s).')

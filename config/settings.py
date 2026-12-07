@@ -34,6 +34,7 @@ DEBUG = os.getenv('DJANGO_DEBUG', 'true').lower() == 'true'
 # The bypass is restricted to local development and creates a visibly marked test payment.
 PAYMENTS_TEST_MODE = DEBUG and os.getenv('PAYMENTS_TEST_MODE', 'false').lower() == 'true'
 STORE_PAYMENT_PHONE = os.getenv('STORE_PAYMENT_PHONE', '').strip()
+STORE_BANK_TRANSFER_ACCOUNT = os.getenv('STORE_BANK_TRANSFER_ACCOUNT', '5354567361084907').strip()
 PAYSUITE_API_URL = os.getenv('PAYSUITE_API_URL', 'https://paysuite.tech/api/v1').strip().rstrip('/')
 PAYSUITE_API_TOKEN = os.getenv('PAYSUITE_API_TOKEN', '').strip()
 PAYSUITE_WEBHOOK_SECRET = os.getenv('PAYSUITE_WEBHOOK_SECRET', '').strip()

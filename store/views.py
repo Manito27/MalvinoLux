@@ -33,6 +33,18 @@ from .serializers import (
     get_user_role,
 )
 
+MANUAL_PAYMENT_METHODS = (
+    Payment.Method.BANK_TRANSFER,
+    Payment.Method.CASH,
+)
+
+TEST_PAYMENT_METHODS = (
+    Payment.Method.VISA,
+    Payment.Method.MBWAY,
+    Payment.Method.PAYPAL,
+    Payment.Method.APPLE_PAY,
+)
+
 
 class PDFRenderer(BaseRenderer):
     media_type = 'application/pdf'
@@ -100,11 +112,21 @@ class PaymentOptionsView(APIView):
     authentication_classes = []
 
     def get(self, request):
+        methods = [
+            Payment.Method.MPESA,
+            Payment.Method.EMOLA,
+            Payment.Method.CREDIT_CARD,
+            *MANUAL_PAYMENT_METHODS,
+        ]
+        if settings.PAYMENTS_TEST_MODE:
+            methods.extend(TEST_PAYMENT_METHODS)
         return Response({
             'phone_transfer_number': settings.STORE_PAYMENT_PHONE,
+            'bank_transfer_account': settings.STORE_BANK_TRANSFER_ACCOUNT,
             'test_mode': settings.PAYMENTS_TEST_MODE,
+            'test_methods_enabled': settings.PAYMENTS_TEST_MODE,
             'paysuite_enabled': bool(settings.PAYSUITE_API_TOKEN),
-            'methods': [Payment.Method.MPESA, Payment.Method.EMOLA, Payment.Method.CREDIT_CARD, Payment.Method.CASH],
+            'methods': methods,
         })
 
 
@@ -182,10 +204,11 @@ class AdminPaymentViewSet(viewsets.ReadOnlyModelViewSet):
     ordering_fields = ('created_at', 'amount', 'status')
 
     @action(detail=True, methods=['post'], url_path='approve-cash')
+    @transaction.atomic
     def approve_cash(self, request, pk=None):
         payment = self.get_object()
-        if payment.method != Payment.Method.CASH:
-            raise ValidationError({'detail': 'Apenas pagamentos em dinheiro podem ser aprovados manualmente.'})
+        if payment.method not in (Payment.Method.CASH, Payment.Method.BANK_TRANSFER):
+            raise ValidationError({'detail': 'Apenas pagamentos manuais podem ser aprovados.'})
         if payment.status != Payment.Status.PENDING:
             raise ValidationError({'detail': 'Este pagamento já não está pendente.'})
 
@@ -196,6 +219,10 @@ class AdminPaymentViewSet(viewsets.ReadOnlyModelViewSet):
             payment.order.status = Order.Status.PROCESSING
             payment.order.save(update_fields=('status', 'updated_at'))
         return Response(PaymentSerializer(payment).data)
+
+    @action(detail=True, methods=['post'], url_path='approve-manual')
+    def approve_manual(self, request, pk=None):
+        return self.approve_cash(request, pk)
 
 
 class CustomerRegistrationView(APIView):
@@ -407,6 +434,18 @@ class PaySuiteCustomerOrdersView(APIView):
             raise ValidationError({'items': unavailable, 'detail': 'Revê os artigos e o stock no teu saco.'})
 
         method = checkout_data['method']
+        is_test_payment = method in TEST_PAYMENT_METHODS
+        if is_test_payment:
+            provider = 'test'
+            payment_status = Payment.Status.TEST_PAID
+            paid_at = timezone.now()
+            reference_prefix = 'MLT-'
+        else:
+            provider = 'manual' if method in MANUAL_PAYMENT_METHODS else 'paysuite'
+            payment_status = Payment.Status.PENDING
+            paid_at = None
+            reference_prefix = 'ML'
+
         subtotal = cart.subtotal
         order = Order.objects.create(
             customer=customer,
@@ -415,7 +454,11 @@ class PaySuiteCustomerOrdersView(APIView):
             subtotal=subtotal,
             delivery_fee=0,
             total=subtotal,
-            notes=checkout_data.get('notes', ''),
+            notes=(
+                f'Pagamento simulado em modo de teste: {method}.'
+                if is_test_payment
+                else checkout_data.get('notes', '')
+            ),
         )
         OrderItem.objects.bulk_create([
             OrderItem(
@@ -429,14 +472,15 @@ class PaySuiteCustomerOrdersView(APIView):
         ])
         payment = Payment.objects.create(
             order=order,
-            reference=f"ML{uuid4().hex[:18].upper()}",
+            reference=f"{reference_prefix}{uuid4().hex[:18].upper()}",
             method=method,
-            provider='manual' if method == Payment.Method.CASH else 'paysuite',
+            provider=provider,
             amount=order.total,
-            status=Payment.Status.PENDING,
+            status=payment_status,
+            paid_at=paid_at,
         )
 
-        if method != Payment.Method.CASH:
+        if not is_test_payment and method not in MANUAL_PAYMENT_METHODS:
             provider_data = create_payment_request(payment, order)
             payment.provider_payment_id = provider_data['id']
             payment.checkout_url = provider_data['checkout_url']
@@ -450,8 +494,13 @@ class PaySuiteCustomerOrdersView(APIView):
         checkout = OrderCheckoutSerializer(data=request.data)
         checkout.is_valid(raise_exception=True)
         method = checkout.validated_data['method']
-        if method != Payment.Method.CASH and method not in PAYSUITE_METHODS:
-            raise ValidationError({'method': 'Escolhe M-Pesa, e-Mola, cartão ou dinheiro físico.'})
+        if method in TEST_PAYMENT_METHODS and not settings.PAYMENTS_TEST_MODE:
+            return Response(
+                {'detail': 'Este método só está disponível em modo de teste.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        if method not in MANUAL_PAYMENT_METHODS + TEST_PAYMENT_METHODS and method not in PAYSUITE_METHODS:
+            raise ValidationError({'method': 'Escolhe M-Pesa, e-Mola, cartão, transferência bancária ou dinheiro físico.'})
 
         customer = get_customer(request.user)
         try:
@@ -463,7 +512,7 @@ class PaySuiteCustomerOrdersView(APIView):
         order = Order.objects.select_related('customer__user').prefetch_related('items', 'payments').get(pk=order.pk)
         response_data = OrderSerializer(order).data
         response_data['checkout_url'] = payment.checkout_url
-        response_data['requires_admin_approval'] = payment.method == Payment.Method.CASH
+        response_data['requires_admin_approval'] = payment.method in MANUAL_PAYMENT_METHODS
         return Response(response_data, status=status.HTTP_201_CREATED)
 
 

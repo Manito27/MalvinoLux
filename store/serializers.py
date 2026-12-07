@@ -328,10 +328,11 @@ class PaymentSerializer(serializers.ModelSerializer):
         order = attrs.get('order', getattr(self.instance, 'order', None))
         if self.instance and 'order' in attrs and order.pk != self.instance.order_id:
             raise serializers.ValidationError({'order': 'Nao e possivel transferir um pagamento para outra encomenda.'})
-        if 'method' in attrs and attrs['method'] != Payment.Method.CASH:
-            raise serializers.ValidationError({'method': 'O pagamento da loja e feito presencialmente, em dinheiro.'})
-        if self.instance is None and attrs.get('method') != Payment.Method.CASH:
-            raise serializers.ValidationError({'method': 'O pagamento da loja e feito presencialmente, em dinheiro.'})
+        manual_methods = (Payment.Method.CASH, Payment.Method.BANK_TRANSFER)
+        if 'method' in attrs and attrs['method'] not in manual_methods:
+            raise serializers.ValidationError({'method': 'Apenas pagamentos em dinheiro ou por transferência bancária podem ser registados manualmente.'})
+        if self.instance is None and attrs.get('method') not in manual_methods:
+            raise serializers.ValidationError({'method': 'Apenas pagamentos em dinheiro ou por transferência bancária podem ser registados manualmente.'})
         if self.instance is None and order and 'amount' not in attrs:
             attrs['amount'] = order.total
         return attrs
