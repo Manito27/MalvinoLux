@@ -58,7 +58,7 @@ def return_urls(order_id):
 
 
 def is_configured():
-    if not (is_test_mode() or settings.STRIPE_SECRET_KEY.startswith(('sk_live_', 'rk_live_'))):
+    if not (is_test_mode() or is_live_mode()):
         return False
     try:
         url = validated_return_url()
@@ -71,6 +71,10 @@ def is_configured():
 
 def is_test_mode():
     return settings.STRIPE_SECRET_KEY.startswith(('sk_test_', 'rk_test_'))
+
+
+def is_live_mode():
+    return settings.STRIPE_SECRET_KEY.startswith(('sk_live_', 'rk_live_'))
 
 
 def localization_enabled():
@@ -190,11 +194,37 @@ def reconcile_payment(payment, *, cancel=False):
     if payment.status != Payment.Status.PENDING:
         return payment, ''
 
+    if is_live_mode() and is_untracked_test_checkout(payment):
+        return close_test_checkout(payment), ''
+
     session = get_checkout_session(payment, cancel=cancel)
     payment = apply_checkout_session(payment, session)
     if payment.status == Payment.Status.PENDING and session.get('status') == 'open':
         return payment, session.get('url') or ''
     return payment, ''
+
+
+def is_untracked_test_checkout(payment):
+    return (
+        payment.provider_payment_id.startswith('cs_test_')
+        and payment.order.stock_state == Order.StockState.UNTRACKED
+    )
+
+
+def lock_checkout_payment(payment):
+    # Use the same customer lock for checkout, cart edits and webhook delivery.
+    Customer.objects.select_for_update().get(pk=payment.order.customer_id)
+    order = Order.objects.select_for_update().get(pk=payment.order_id)
+    payment.refresh_from_db()
+    payment.order = order
+
+
+@transaction.atomic
+def close_test_checkout(payment):
+    lock_checkout_payment(payment)
+    if payment.status == Payment.Status.PENDING and is_untracked_test_checkout(payment):
+        fail_payment(payment, 'A sessão de teste foi encerrada após a mudança para pagamentos reais.')
+    return payment
 
 
 def session_matches_payment(session, payment):
@@ -220,11 +250,7 @@ def apply_checkout_session(payment, session, event_type=None):
         logger.warning('Sessão Stripe divergente para o pagamento %s.', payment.pk)
         raise StripeCheckoutError('Os dados da sessão Stripe não correspondem ao pagamento.')
 
-    # Use the same customer lock for checkout, cart edits and webhook delivery.
-    Customer.objects.select_for_update().get(pk=payment.order.customer_id)
-    order = Order.objects.select_for_update().get(pk=payment.order_id)
-    payment.refresh_from_db()
-    payment.order = order
+    lock_checkout_payment(payment)
     if payment.status != Payment.Status.PENDING:
         return payment
 

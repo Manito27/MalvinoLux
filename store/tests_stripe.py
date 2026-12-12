@@ -52,13 +52,15 @@ class StripeCheckoutTests(APITestCase):
 
     def open_session(self, params, *, options):
         line_items = params['line_items']
-        session_id = f'cs_fixture_{self.sessions.create.call_count}'
+        live = settings.STRIPE_SECRET_KEY.startswith('sk_live_')
+        mode = 'live' if live else 'test'
+        session_id = f'cs_{mode}_fixture_{self.sessions.create.call_count}'
         return {
             'id': session_id,
             'url': f'https://checkout.stripe.com/c/pay/{session_id}',
             'status': 'open',
             'payment_status': 'unpaid',
-            'livemode': settings.STRIPE_SECRET_KEY.startswith('sk_live_'),
+            'livemode': live,
             'mode': 'payment',
             'client_reference_id': params['client_reference_id'],
             'amount_total': sum(item['quantity'] * item['price_data']['unit_amount'] for item in line_items),
@@ -166,6 +168,40 @@ class StripeCheckoutTests(APITestCase):
         cart = self.client.get(self.cart_url).data
         self.assertEqual(cart['item_count'], 2)
         self.assertIsNone(cart['stripe_checkout'])
+
+    def test_switching_to_live_closes_pending_sandbox_checkout_without_touching_stock(self):
+        with override_settings(STRIPE_SECRET_KEY='sk_test_local_fixture'):
+            payment = self.checkout()
+
+        url = f'{self.orders_url}{payment.order_id}/stripe/'
+        response = self.client.post(url, {'action': 'cancel'}, format='json')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['status'], Payment.Status.FAILED)
+        self.assertEqual(response.data['checkout_url'], '')
+        self.sessions.retrieve.assert_not_called()
+        self.sessions.expire.assert_not_called()
+        payment.order.refresh_from_db()
+        self.assertEqual(payment.order.status, Order.Status.CANCELLED)
+        self.assertEqual(payment.order.stock_state, Order.StockState.UNTRACKED)
+        cart = self.client.get(self.cart_url).data
+        self.assertEqual(cart['item_count'], 2)
+        self.assertIsNone(cart['stripe_checkout'])
+        self.item.product.refresh_from_db()
+        self.assertEqual(self.item.product.stock, 8)
+
+    def test_missing_live_session_remains_pending(self):
+        payment = self.checkout()
+        self.sessions.retrieve.side_effect = stripe.InvalidRequestError(
+            'No such checkout session', param=None, code='resource_missing', http_status=404,
+        )
+        response = self.client.post(f'{self.orders_url}{payment.order_id}/stripe/', {'action': 'cancel'}, format='json')
+
+        self.assertEqual(response.status_code, 503)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, Payment.Status.PENDING)
+        self.assertEqual(payment.order.stock_state, Order.StockState.RESERVED)
+        self.sessions.expire.assert_not_called()
 
     def test_repeat_checkout_reports_completed_payment_without_creating_another(self):
         payment = self.checkout()
