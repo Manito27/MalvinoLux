@@ -249,6 +249,7 @@ class Payment(TimestampedModel):
         EMOLA = 'emola', 'e-Mola'
         CREDIT_CARD = 'credit_card', 'Cartão bancário'
         VISA = 'visa', 'Cartão Visa'
+        STRIPE = 'stripe', 'Pagamento internacional Stripe'
         MBWAY = 'mbway', 'MB WAY'
         PAYPAL = 'paypal', 'PayPal'
         APPLE_PAY = 'apple_pay', 'Apple Pay'
@@ -274,6 +275,8 @@ class Payment(TimestampedModel):
     provider = models.CharField(max_length=20, default='manual')
     provider_payment_id = models.CharField(max_length=100, blank=True)
     checkout_url = models.URLField(max_length=1000, blank=True)
+    checkout_amount_minor = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
+    checkout_currency = models.CharField(max_length=3, blank=True, editable=False)
     failure_reason = models.TextField(blank=True)
     amount = models.DecimalField(
         max_digits=12,

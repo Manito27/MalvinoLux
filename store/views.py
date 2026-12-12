@@ -137,6 +137,8 @@ class PaymentOptionsView(APIView):
             methods.extend(PAYSUITE_METHODS)
         if stripe_enabled:
             methods.append(Payment.Method.VISA)
+            if stripe_checkout.localization_enabled():
+                methods.append(Payment.Method.STRIPE)
         if settings.PAYMENTS_TEST_MODE:
             methods.extend(TEST_PAYMENT_METHODS)
         return Response({
@@ -486,6 +488,7 @@ class CheckoutOrdersView(APIView):
         orders = Order.objects.filter(customer=customer).prefetch_related('items', 'payments').order_by('-created_at')
         return Response(OrderSerializer(orders, many=True).data)
 
+    @transaction.atomic
     def create_order(self, customer, cart, checkout_data):
         cart_items = list(CartItem.objects.filter(cart=cart))
         if not cart_items:
@@ -509,7 +512,7 @@ class CheckoutOrdersView(APIView):
 
         method = checkout_data['method']
         is_test_payment = method in TEST_PAYMENT_METHODS
-        is_stripe_payment = method == Payment.Method.VISA
+        is_stripe_payment = method in stripe_checkout.METHODS
         reserves_stock = not (is_test_payment or (is_stripe_payment and stripe_checkout.is_test_mode()))
         if is_test_payment:
             provider = 'test'
@@ -576,7 +579,9 @@ class CheckoutOrdersView(APIView):
             session = stripe_checkout.create_checkout_session(payment, order, order_items)
             payment.provider_payment_id = session['id']
             payment.checkout_url = session['url']
-            payment.save(update_fields=('provider_payment_id', 'checkout_url', 'updated_at'))
+            payment.save(update_fields=(
+                'provider_payment_id', 'checkout_url', 'checkout_amount_minor', 'checkout_currency', 'updated_at',
+            ))
             return order, payment
 
         if method in PAYSUITE_METHODS:
@@ -593,9 +598,14 @@ class CheckoutOrdersView(APIView):
         checkout = OrderCheckoutSerializer(data=request.data)
         checkout.is_valid(raise_exception=True)
         method = checkout.validated_data['method']
-        if method == Payment.Method.VISA and not stripe_checkout.is_configured():
+        if method in stripe_checkout.METHODS and not stripe_checkout.is_configured():
             return Response(
                 {'detail': 'O pagamento por Stripe ainda não está configurado.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        if method == Payment.Method.STRIPE and not stripe_checkout.localization_enabled():
+            return Response(
+                {'detail': 'O pagamento internacional ainda não está configurado.'},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         if method in TEST_PAYMENT_METHODS and not settings.PAYMENTS_TEST_MODE:
@@ -605,31 +615,38 @@ class CheckoutOrdersView(APIView):
             )
         if method == Payment.Method.BANK_TRANSFER and not settings.STORE_BANK_TRANSFER_ACCOUNT:
             raise ValidationError({'detail': 'A transferência bancária está indisponível.'})
-        if method not in (*MANUAL_PAYMENT_METHODS, *TEST_PAYMENT_METHODS, *PAYSUITE_METHODS, Payment.Method.VISA):
+        if method not in (*MANUAL_PAYMENT_METHODS, *TEST_PAYMENT_METHODS, *PAYSUITE_METHODS, *stripe_checkout.METHODS):
             raise ValidationError({'method': 'Escolhe um método disponível no checkout.'})
 
         customer = get_customer(request.user)
-        try:
-            with transaction.atomic():
-                customer = Customer.objects.select_for_update().get(pk=customer.pk)
-                cart = get_active_cart(customer)
-                payment = stripe_checkout.pending_payment(cart)
-                if payment and method != Payment.Method.VISA:
-                    return Response(
-                        {'detail': 'Conclui ou cancela o pagamento Stripe antes de escolher outro método.'},
-                        status=status.HTTP_409_CONFLICT,
-                    )
+        with transaction.atomic():
+            customer = Customer.objects.select_for_update().get(pk=customer.pk)
+            cart = get_active_cart(customer)
+            payment = stripe_checkout.pending_payment(cart)
+            try:
+                if payment:
+                    payment, checkout_url = stripe_checkout.reconcile_payment(payment)
+                    if payment.status == Payment.Status.FAILED:
+                        payment = None
+                    elif payment.status == Payment.Status.PENDING and method != payment.method:
+                        return Response(
+                            {'detail': 'Conclui ou cancela o pagamento Stripe antes de escolher outro método.'},
+                            status=status.HTTP_409_CONFLICT,
+                        )
                 created = payment is None
                 if created:
                     order, payment = self.create_order(customer, cart, checkout.validated_data)
+                    checkout_url = payment.checkout_url
                 else:
                     order = payment.order
-        except (PaySuiteError, stripe_checkout.StripeCheckoutError) as error:
-            return Response({'detail': str(error)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            except ValidationError as error:
+                return Response(error.detail, status=error.status_code)
+            except (PaySuiteError, stripe_checkout.StripeCheckoutError) as error:
+                return Response({'detail': str(error)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         order = Order.objects.select_related('customer__user').prefetch_related('items', 'payments').get(pk=order.pk)
         response_data = OrderSerializer(order).data
-        response_data['checkout_url'] = payment.checkout_url
+        response_data['checkout_url'] = checkout_url
         response_data['requires_admin_approval'] = payment.method in MANUAL_PAYMENT_METHODS
         return Response(response_data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
@@ -646,14 +663,14 @@ class StripeOrderPaymentView(APIView):
         ).first()
         if payment is None:
             raise NotFound('O pagamento Stripe desta encomenda não foi encontrado.')
-        if payment.status == Payment.Status.PENDING:
-            try:
-                session = stripe_checkout.get_checkout_session(payment, cancel=checkout_action == 'cancel')
-                payment = stripe_checkout.apply_checkout_session(payment, session)
-            except stripe_checkout.StripeCheckoutError as error:
-                return Response({'detail': str(error)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        try:
+            payment, checkout_url = stripe_checkout.reconcile_payment(payment, cancel=checkout_action == 'cancel')
+        except stripe_checkout.StripeCheckoutError as error:
+            return Response({'detail': str(error)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-        return Response(PaymentSerializer(payment).data)
+        response_data = PaymentSerializer(payment).data
+        response_data['checkout_url'] = checkout_url
+        return Response(response_data)
 
 
 class StripeWebhookView(APIView):

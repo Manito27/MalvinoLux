@@ -50,6 +50,7 @@ PAYSUITE_RETURN_URL = os.getenv(
 ).strip()
 STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '').strip()
 STRIPE_WEBHOOK_SECRET = os.getenv('STRIPE_WEBHOOK_SECRET', '').strip()
+STRIPE_SETTLEMENT_CURRENCY = os.getenv('STRIPE_SETTLEMENT_CURRENCY', '').strip().lower()
 STRIPE_RETURN_URL = os.getenv(
     'STRIPE_RETURN_URL',
     'http://localhost:5173/' if DEBUG else 'https://malvinoluxe.vercel.app/',

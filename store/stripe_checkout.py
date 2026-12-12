@@ -1,5 +1,6 @@
 import logging
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import stripe
@@ -13,6 +14,13 @@ from .models import Cart, Customer, Order, Payment
 
 logger = logging.getLogger(__name__)
 PROVIDER = 'stripe'
+METHODS = (Payment.Method.VISA, Payment.Method.STRIPE)
+FX_QUOTES_API_VERSION = '2026-09-30.preview'
+ZERO_DECIMAL_CURRENCIES = frozenset((
+    'bif', 'clp', 'djf', 'gnf', 'jpy', 'kmf', 'krw', 'mga', 'pyg', 'rwf', 'ugx', 'vnd', 'vuv',
+    'xaf', 'xof', 'xpf',
+))
+THREE_DECIMAL_CURRENCIES = frozenset(('bhd', 'jod', 'kwd', 'omr', 'tnd'))
 SESSION_EVENTS = (
     'checkout.session.completed',
     'checkout.session.async_payment_succeeded',
@@ -65,21 +73,64 @@ def is_test_mode():
     return settings.STRIPE_SECRET_KEY.startswith(('sk_test_', 'rk_test_'))
 
 
-def sessions_api():
+def localization_enabled():
+    currency = settings.STRIPE_SETTLEMENT_CURRENCY
+    return len(currency) == 3 and currency.isascii() and currency.isalpha()
+
+
+def stripe_client():
     return stripe.StripeClient(
         settings.STRIPE_SECRET_KEY,
         http_client=stripe.RequestsClient(timeout=10),
         max_network_retries=1,
-    ).v1.checkout.sessions
+    )
+
+
+def sessions_api():
+    return stripe_client().v1.checkout.sessions
+
+
+def checkout_exchange_rate(source_currency, settlement_currency):
+    if source_currency == settlement_currency:
+        return Decimal('1')
+    try:
+        quote = stripe_client().raw_request(
+            'post', '/v1/fx_quotes', stripe_version=FX_QUOTES_API_VERSION,
+            from_currencies=[source_currency], to_currency=settlement_currency, lock_duration='none',
+        ).data
+        rate = Decimal(str(quote['rates'][source_currency]['rate_details']['base_rate']))
+        if quote['to_currency'] != settlement_currency or not rate.is_finite() or rate <= 0:
+            raise ValueError('Cotação Stripe inválida.')
+    except stripe.StripeError as error:
+        logger.warning('Falha ao consultar cotação Stripe. Código: %s', error.code)
+        raise StripeCheckoutError('A conversão de moeda está indisponível. Tenta novamente ou paga em MZN.') from error
+    except (InvalidOperation, KeyError, TypeError, ValueError) as error:
+        logger.warning('A Stripe devolveu uma cotação inválida para %s/%s.', source_currency, settlement_currency)
+        raise StripeCheckoutError('A conversão de moeda está indisponível. Tenta novamente ou paga em MZN.') from error
+    return rate
+
+
+def checkout_unit_amount(price, rate, currency):
+    converted_price = price * rate
+    if currency in ('isk', 'ugx'):
+        return int(converted_price.to_integral_value(rounding=ROUND_HALF_UP)) * 100
+    if currency in ZERO_DECIMAL_CURRENCIES:
+        return int(converted_price.to_integral_value(rounding=ROUND_HALF_UP))
+    amount = int((converted_price * 100).to_integral_value(rounding=ROUND_HALF_UP))
+    # Stripe requires a trailing zero for charges in three-decimal currencies.
+    return amount * 10 if currency in THREE_DECIMAL_CURRENCIES else amount
 
 
 def create_checkout_session(payment, order, items):
+    localized = payment.method == Payment.Method.STRIPE
+    source_currency = payment.currency.lower()
+    currency = settings.STRIPE_SETTLEMENT_CURRENCY if localized else source_currency
+    rate = checkout_exchange_rate(source_currency, currency)
     params = {
         **return_urls(order.pk),
         'mode': 'payment',
-        'locale': 'pt',
-        'payment_method_types': ['card'],
-        'adaptive_pricing': {'enabled': False},
+        'locale': 'auto' if localized else 'pt',
+        'adaptive_pricing': {'enabled': localized},
         'client_reference_id': payment.reference,
         'metadata': {'order_number': order.order_number, 'payment_reference': payment.reference},
         'expires_at': int((timezone.now() + timedelta(minutes=45)).timestamp()),
@@ -87,19 +138,27 @@ def create_checkout_session(payment, order, items):
         'line_items': [{
             'quantity': item.quantity,
             'price_data': {
-                'currency': payment.currency.lower(),
-                'unit_amount': int(item.unit_price * 100),
+                'currency': currency,
+                'unit_amount': checkout_unit_amount(item.unit_price, rate, currency),
                 'product_data': {'name': item.product_name},
             },
         } for item in items],
     }
+    if not localized:
+        params['payment_method_types'] = ['card']
+    payment.checkout_currency = currency
+    payment.checkout_amount_minor = sum(
+        item['quantity'] * item['price_data']['unit_amount'] for item in params['line_items']
+    )
+    if payment.checkout_amount_minor <= 0:
+        raise StripeCheckoutError('O total da encomenda está abaixo do mínimo na moeda do checkout.')
     try:
         session = sessions_api().create(params, options={'idempotency_key': payment.reference})
     except stripe.StripeError as error:
         logger.warning('Falha ao criar checkout Stripe. Código: %s', error.code)
         if error.code in ('amount_too_small', 'amount_too_large'):
             raise StripeCheckoutError('O total da encomenda está fora dos limites de pagamento da Stripe.') from error
-        raise StripeCheckoutError('Não foi possível abrir o pagamento por cartão. Tenta novamente.') from error
+        raise StripeCheckoutError('Não foi possível abrir o pagamento na Stripe. Tenta novamente.') from error
     if not (
         session.get('id') and session.get('url') and session.get('status') == 'open'
         and session.get('livemode') is (not is_test_mode())
@@ -127,12 +186,27 @@ def get_checkout_session(payment, *, cancel=False):
         raise StripeCheckoutError('Não foi possível verificar o estado do pagamento na Stripe. Tenta novamente.') from error
 
 
+def reconcile_payment(payment, *, cancel=False):
+    if payment.status != Payment.Status.PENDING:
+        return payment, ''
+
+    session = get_checkout_session(payment, cancel=cancel)
+    payment = apply_checkout_session(payment, session)
+    if payment.status == Payment.Status.PENDING and session.get('status') == 'open':
+        return payment, session.get('url') or ''
+    return payment, ''
+
+
 def session_matches_payment(session, payment):
+    expected_amount = payment.checkout_amount_minor
+    if expected_amount is None:
+        expected_amount = int(payment.amount * 100)
+    expected_currency = payment.checkout_currency or payment.currency.lower()
     return (
         session.get('mode') == 'payment'
         and session.get('client_reference_id') == payment.reference
-        and session.get('amount_total') == int(payment.amount * 100)
-        and session.get('currency') == payment.currency.lower()
+        and session.get('amount_total') == expected_amount
+        and session.get('currency') == expected_currency
     )
 
 

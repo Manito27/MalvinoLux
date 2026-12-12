@@ -108,7 +108,7 @@ fica marcado como **Pago de teste**.
 
 O PaySuite não disponibiliza sandbox; usa uma conta empresarial e testa com cuidado antes de publicar.
 
-## Pagamentos Visa com Stripe
+## Pagamentos com Stripe
 
 O checkout **Cartão Visa** abre uma página hospedada pela Stripe e cobra em meticais (MZN).
 A Stripe disponibiliza o tipo de pagamento `card`, que aceita Visa e pode aceitar outras bandeiras
@@ -161,6 +161,18 @@ MZN é uma [moeda de cobrança suportada](https://docs.stripe.com/currencies).
 Confirma a [disponibilidade na jurisdição da empresa](https://stripe.com/global)
 antes de ativar pagamentos reais. Moçambique não consta da lista pública de países
 com abertura direta de conta Stripe Payments.
+
+Para mostrar **Pagamento internacional**, define `STRIPE_SETTLEMENT_CURRENCY=eur` se o EUR
+for uma moeda de liquidação da tua conta. A Stripe permite que o cliente pague na moeda-base
+da sessão ou na moeda local quando elegível. O checkout usa uma [cotação da Stripe](https://docs.stripe.com/payments/currencies/localize-prices/fx-quotes-api)
+para calcular os preços na moeda-base da sessão e [Adaptive Pricing](https://docs.stripe.com/payments/currencies/localize-prices/adaptive-pricing.md?payment-ui=stripe-hosted)
+para os apresentar na moeda do cliente. Concede à chave restrita do backend acesso para criar
+cotações FX e sessões de Checkout. Ativa os métodos pretendidos nas [configurações da Stripe](https://dashboard.stripe.com/settings/payment_methods).
+A encomenda e a factura continuam denominadas em MZN. O pagamento directo em MZN está disponível
+através de **Cartão Visa**.
+
+Em sandbox, usa um cliente com um e-mail como `teste+location_PT@example.com` ou
+`teste+location_US@example.com` para simular a moeda e os métodos apresentados nesse país.
 
 ## Abrir noutros dispositivos da rede local
 
