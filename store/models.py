@@ -187,9 +187,18 @@ class Order(TimestampedModel):
         DELIVERED = 'delivered', 'Entregue'
         CANCELLED = 'cancelled', 'Cancelada'
 
+    class StockState(models.TextChoices):
+        UNTRACKED = 'untracked', 'Sem movimento de stock'
+        RESERVED = 'reserved', 'Reservado'
+        SOLD = 'sold', 'Vendido'
+        RELEASED = 'released', 'Devolvido ao stock'
+
     customer = models.ForeignKey(Customer, on_delete=models.PROTECT, related_name='orders')
     order_number = models.CharField(max_length=24, unique=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    stock_state = models.CharField(
+        max_length=10, choices=StockState.choices, default=StockState.UNTRACKED, db_default=StockState.UNTRACKED,
+    )
     subtotal = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
     delivery_fee = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
     total = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
@@ -257,6 +266,9 @@ class Payment(TimestampedModel):
         REFUNDED = 'refunded', 'Reembolsado'
 
     order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name='payments')
+    checkout_cart = models.ForeignKey(
+        Cart, on_delete=models.PROTECT, related_name='checkout_payments', null=True, blank=True,
+    )
     reference = models.CharField(max_length=64, unique=True)
     method = models.CharField(max_length=20, choices=Method.choices)
     provider = models.CharField(max_length=20, default='manual')
@@ -278,6 +290,13 @@ class Payment(TimestampedModel):
         verbose_name_plural = 'pagamentos'
         indexes = [
             models.Index(fields=['status', 'created_at']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['checkout_cart'],
+                condition=models.Q(provider='stripe', status='pending'),
+                name='unique_pending_stripe_cart',
+            ),
         ]
 
     def __str__(self):

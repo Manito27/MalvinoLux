@@ -9,3 +9,4 @@ django-storages[s3]>=1.14,<2
 gunicorn>=23,<24
 whitenoise>=6.9,<7
 requests>=2.31,<3
+stripe==14.4.0

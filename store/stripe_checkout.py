@@ -1,0 +1,174 @@
+import logging
+from datetime import timedelta
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import stripe
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from .fulfillment import confirm_payment, fail_payment
+from .models import Cart, Customer, Order, Payment
+
+
+logger = logging.getLogger(__name__)
+PROVIDER = 'stripe'
+SESSION_EVENTS = (
+    'checkout.session.completed',
+    'checkout.session.async_payment_succeeded',
+    'checkout.session.async_payment_failed',
+    'checkout.session.expired',
+)
+
+
+class StripeCheckoutError(Exception):
+    pass
+
+
+def pending_payment(cart):
+    return cart.checkout_payments.filter(
+        provider=PROVIDER, status=Payment.Status.PENDING,
+    ).select_related('order').first()
+
+
+def validated_return_url():
+    url = urlsplit(settings.STRIPE_RETURN_URL)
+    if not url.hostname or url.username or url.password or (
+        url.scheme != 'https' and not (settings.DEBUG and url.scheme == 'http')
+    ):
+        raise ValueError('STRIPE_RETURN_URL inválida.')
+    return url
+
+
+def return_urls(order_id):
+    url = validated_return_url()
+    query = dict(parse_qsl(url.query, keep_blank_values=True), order_id=order_id)
+    return {
+        f'{result}_url': urlunsplit(url._replace(query=urlencode(dict(query, stripe_checkout=result))))
+        for result in ('success', 'cancel')
+    }
+
+
+def is_configured():
+    if not (is_test_mode() or settings.STRIPE_SECRET_KEY.startswith(('sk_live_', 'rk_live_'))):
+        return False
+    try:
+        url = validated_return_url()
+    except ValueError:
+        return False
+    return settings.STRIPE_WEBHOOK_SECRET.startswith('whsec_') or (
+        settings.DEBUG and is_test_mode() and url.hostname in ('localhost', '127.0.0.1', '::1')
+    )
+
+
+def is_test_mode():
+    return settings.STRIPE_SECRET_KEY.startswith(('sk_test_', 'rk_test_'))
+
+
+def sessions_api():
+    return stripe.StripeClient(
+        settings.STRIPE_SECRET_KEY,
+        http_client=stripe.RequestsClient(timeout=10),
+        max_network_retries=1,
+    ).v1.checkout.sessions
+
+
+def create_checkout_session(payment, order, items):
+    params = {
+        **return_urls(order.pk),
+        'mode': 'payment',
+        'locale': 'pt',
+        'payment_method_types': ['card'],
+        'adaptive_pricing': {'enabled': False},
+        'client_reference_id': payment.reference,
+        'metadata': {'order_number': order.order_number, 'payment_reference': payment.reference},
+        'expires_at': int((timezone.now() + timedelta(minutes=45)).timestamp()),
+        'customer_email': order.customer.email,
+        'line_items': [{
+            'quantity': item.quantity,
+            'price_data': {
+                'currency': payment.currency.lower(),
+                'unit_amount': int(item.unit_price * 100),
+                'product_data': {'name': item.product_name},
+            },
+        } for item in items],
+    }
+    try:
+        session = sessions_api().create(params, options={'idempotency_key': payment.reference})
+    except stripe.StripeError as error:
+        logger.warning('Falha ao criar checkout Stripe. Código: %s', error.code)
+        if error.code in ('amount_too_small', 'amount_too_large'):
+            raise StripeCheckoutError('O total da encomenda está fora dos limites de pagamento da Stripe.') from error
+        raise StripeCheckoutError('Não foi possível abrir o pagamento por cartão. Tenta novamente.') from error
+    if not (
+        session.get('id') and session.get('url') and session.get('status') == 'open'
+        and session.get('livemode') is (not is_test_mode())
+        and session_matches_payment(session, payment)
+    ):
+        raise StripeCheckoutError('A Stripe devolveu uma sessão de pagamento inválida.')
+    return session
+
+
+def get_checkout_session(payment, *, cancel=False):
+    sessions = sessions_api()
+    try:
+        session = sessions.retrieve(payment.provider_payment_id)
+        if cancel and session.get('status') == 'open':
+            try:
+                return sessions.expire(payment.provider_payment_id)
+            except stripe.InvalidRequestError:
+                # The buyer may have completed the session in another tab.
+                session = sessions.retrieve(payment.provider_payment_id)
+                if session.get('status') == 'open':
+                    raise
+        return session
+    except stripe.StripeError as error:
+        logger.warning('Falha ao consultar checkout Stripe. Código: %s', error.code)
+        raise StripeCheckoutError('Não foi possível verificar o estado do pagamento na Stripe. Tenta novamente.') from error
+
+
+def session_matches_payment(session, payment):
+    return (
+        session.get('mode') == 'payment'
+        and session.get('client_reference_id') == payment.reference
+        and session.get('amount_total') == int(payment.amount * 100)
+        and session.get('currency') == payment.currency.lower()
+    )
+
+
+@transaction.atomic
+def apply_checkout_session(payment, session, event_type=None):
+    if (
+        session.get('id') != payment.provider_payment_id
+        or type(session.get('livemode')) is not bool
+        or not session_matches_payment(session, payment)
+    ):
+        logger.warning('Sessão Stripe divergente para o pagamento %s.', payment.pk)
+        raise StripeCheckoutError('Os dados da sessão Stripe não correspondem ao pagamento.')
+
+    # Use the same customer lock for checkout, cart edits and webhook delivery.
+    Customer.objects.select_for_update().get(pk=payment.order.customer_id)
+    order = Order.objects.select_for_update().get(pk=payment.order_id)
+    payment.refresh_from_db()
+    payment.order = order
+    if payment.status != Payment.Status.PENDING:
+        return payment
+
+    session_status = session.get('status')
+    paid = session_status == 'complete' and session.get('payment_status') == 'paid'
+    expired = session_status == 'expired'
+    failed = session_status == 'complete' and event_type == 'checkout.session.async_payment_failed'
+    if not (paid or expired or failed):
+        return payment
+
+    if paid:
+        confirm_payment(payment, test=not session['livemode'])
+        Cart.objects.filter(pk=payment.checkout_cart_id, status=Cart.Status.ACTIVE).update(
+            status=Cart.Status.CONVERTED, updated_at=payment.paid_at,
+        )
+    else:
+        fail_payment(
+            payment,
+            'A sessão de pagamento Stripe expirou ou foi cancelada.' if expired else 'A Stripe não confirmou o pagamento.',
+        )
+    return payment

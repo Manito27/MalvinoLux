@@ -3,10 +3,11 @@ from uuid import uuid4
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import serializers
 
+from . import stripe_checkout
 from .models import (
     Cart,
     CartItem,
@@ -41,6 +42,7 @@ class ProductSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source='category.name', read_only=True)
     price_currency = serializers.SerializerMethodField()
     status_label = serializers.CharField(read_only=True)
+    expected_stock = serializers.IntegerField(min_value=0, required=False, write_only=True)
 
     class Meta:
         model = Product
@@ -59,6 +61,7 @@ class ProductSerializer(serializers.ModelSerializer):
             'label',
             'tone',
             'stock',
+            'expected_stock',
             'is_active',
             'status_label',
             'created_at',
@@ -73,6 +76,11 @@ class ProductSerializer(serializers.ModelSerializer):
         if image and image.size > 5 * 1024 * 1024:
             raise serializers.ValidationError('A imagem não pode ultrapassar 5 MB.')
         return image
+
+    def validate_expected_stock(self, value):
+        if self.instance is None:
+            raise serializers.ValidationError('O stock anterior aplica-se apenas a artigos existentes.')
+        return value
 
 
 class CustomerSerializer(serializers.ModelSerializer):
@@ -103,22 +111,23 @@ class CustomerRegistrationSerializer(serializers.Serializer):
             raise serializers.ValidationError(error.messages) from error
         return value
 
-    @transaction.atomic
     def create(self, validated_data):
         email = validated_data['email']
         name_parts = validated_data['name'].strip().split(maxsplit=1)
-        user = User.objects.create_user(
-            username=email,
-            email=email,
-            password=validated_data['password'],
-            first_name=name_parts[0],
-            last_name=name_parts[1] if len(name_parts) > 1 else '',
-        )
-        return Customer.objects.create(
-            user=user,
-            name=validated_data['name'].strip(),
-            contact=validated_data['contact'].strip(),
-        )
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(
+                    username=email,
+                    email=email,
+                    password=validated_data['password'],
+                    first_name=name_parts[0],
+                    last_name=name_parts[1] if len(name_parts) > 1 else '',
+                )
+                return Customer.objects.create(user=user, name=validated_data['name'], contact=validated_data['contact'])
+        except IntegrityError as error:
+            if User.objects.filter(username=email).exists():
+                raise serializers.ValidationError({'email': 'Já existe uma conta com este email.'}) from error
+            raise
 
 
 class LoginSerializer(serializers.Serializer):
@@ -155,7 +164,7 @@ class CartItemSerializer(serializers.ModelSerializer):
     product = ProductSerializer(read_only=True)
     product_id = serializers.PrimaryKeyRelatedField(
         source='product',
-        queryset=Product.objects.filter(is_active=True),
+        queryset=Product.objects.filter(is_active=True, category__is_active=True),
         write_only=True,
         required=True,
     )
@@ -173,6 +182,8 @@ class CartItemSerializer(serializers.ModelSerializer):
 
         if product is None:
             return attrs
+        if self.instance and product.pk != self.instance.product_id:
+            raise serializers.ValidationError({'product_id': 'Remove esta linha antes de escolher outro artigo.'})
 
         existing_quantity = 0
         if cart and self.instance is None:
@@ -180,6 +191,8 @@ class CartItemSerializer(serializers.ModelSerializer):
             if existing:
                 existing_quantity = existing.quantity
 
+        if not product.is_active or not product.category.is_active:
+            raise serializers.ValidationError({'product_id': 'Este artigo já não está disponível.'})
         if product.stock < existing_quantity + quantity:
             raise serializers.ValidationError({'quantity': 'A quantidade pedida excede o stock disponível.'})
         return attrs
@@ -190,14 +203,26 @@ class CartSerializer(serializers.ModelSerializer):
     item_count = serializers.IntegerField(read_only=True)
     subtotal = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
     currency = serializers.SerializerMethodField()
+    stripe_checkout = serializers.SerializerMethodField()
 
     class Meta:
         model = Cart
-        fields = ('id', 'status', 'items', 'item_count', 'subtotal', 'currency', 'updated_at')
+        fields = ('id', 'status', 'items', 'item_count', 'subtotal', 'currency', 'stripe_checkout', 'updated_at')
         read_only_fields = fields
 
     def get_currency(self, obj):
         return 'MZN'
+
+    def get_stripe_checkout(self, obj):
+        payment = stripe_checkout.pending_payment(obj)
+        if payment is None:
+            return None
+        return {
+            'order_id': payment.order_id,
+            'order_number': payment.order.order_number,
+            'checkout_url': payment.checkout_url,
+            'amount': f'{payment.amount:.2f}',
+        }
 
 
 class OrderItemSerializer(serializers.ModelSerializer):

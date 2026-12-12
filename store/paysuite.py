@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+from urllib.parse import urlsplit
 
 import requests
 from django.conf import settings
@@ -18,8 +19,12 @@ PAYSUITE_METHODS = {
 }
 
 
+def is_paysuite_configured():
+    return bool(settings.PAYSUITE_API_TOKEN and settings.PAYSUITE_WEBHOOK_SECRET and settings.PAYSUITE_WEBHOOK_URL)
+
+
 def create_payment_request(payment, order):
-    if not settings.PAYSUITE_API_TOKEN:
+    if not is_paysuite_configured():
         raise PaySuiteError('O PaySuite ainda não está configurado no servidor.')
 
     payload = {
@@ -48,19 +53,24 @@ def create_payment_request(payment, order):
     except (requests.RequestException, ValueError) as error:
         raise PaySuiteError('Não foi possível contactar o PaySuite.') from error
 
-    if not response.ok or response_data.get('status') != 'success':
-        message = response_data.get('message') or f'PaySuite respondeu com o estado {response.status_code}.'
-        raise PaySuiteError(message)
+    if not response.ok or not isinstance(response_data, dict) or response_data.get('status') != 'success':
+        raise PaySuiteError(f'Não foi possível abrir o pagamento PaySuite (HTTP {response.status_code}).')
 
     data = response_data.get('data') or {}
-    if not data.get('id') or not data.get('checkout_url'):
+    if not isinstance(data, dict) or not data.get('id') or not isinstance(data.get('checkout_url'), str):
+        raise PaySuiteError('A resposta do PaySuite não contém um checkout válido.')
+    try:
+        url = urlsplit(data['checkout_url'])
+    except ValueError as error:
+        raise PaySuiteError('A resposta do PaySuite não contém um checkout válido.') from error
+    if url.scheme != 'https' or not url.hostname or url.username or url.password:
         raise PaySuiteError('A resposta do PaySuite não contém um checkout válido.')
     return data
 
 
 def is_valid_webhook_signature(payload, signature):
     secret = settings.PAYSUITE_WEBHOOK_SECRET
-    if not secret or not signature:
+    if not secret or not signature or not signature.isascii():
         return False
     expected = hmac.new(secret.encode('utf-8'), payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature)

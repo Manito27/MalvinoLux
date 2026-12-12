@@ -15,6 +15,7 @@ import os
 import socket
 
 import dj_database_url
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -25,11 +26,12 @@ load_dotenv(BASE_DIR / '.env')
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', 'django-insecure-dev-only-change-this-key')
-
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.getenv('DJANGO_DEBUG', 'true').lower() == 'true'
+is_render = os.getenv('RENDER') == 'true'
+DEBUG = os.getenv('DJANGO_DEBUG', 'false' if is_render else 'true').strip().lower() == 'true'
+SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', '').strip()
+if not DEBUG and (not SECRET_KEY or SECRET_KEY in ('django-insecure-dev-only-change-this-key', 'altera-esta-chave-em-producao')):
+    raise ImproperlyConfigured('Define DJANGO_SECRET_KEY antes de iniciar o Django em produção.')
+SECRET_KEY = SECRET_KEY or 'django-insecure-dev-only-change-this-key'
 
 # The bypass is restricted to local development and creates a visibly marked test payment.
 PAYMENTS_TEST_MODE = DEBUG and os.getenv('PAYMENTS_TEST_MODE', 'false').lower() == 'true'
@@ -45,6 +47,12 @@ PAYSUITE_WEBHOOK_URL = os.getenv(
 PAYSUITE_RETURN_URL = os.getenv(
     'PAYSUITE_RETURN_URL',
     'https://malvinoluxe.vercel.app/?payment=complete',
+).strip()
+STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '').strip()
+STRIPE_WEBHOOK_SECRET = os.getenv('STRIPE_WEBHOOK_SECRET', '').strip()
+STRIPE_RETURN_URL = os.getenv(
+    'STRIPE_RETURN_URL',
+    'http://localhost:5173/' if DEBUG else 'https://malvinoluxe.vercel.app/',
 ).strip()
 
 # Render terminates TLS at its proxy and forwards the original protocol.
@@ -79,12 +87,12 @@ def local_network_hosts():
     return sorted(hosts)
 
 
-configured_hosts = os.getenv('DJANGO_ALLOWED_HOSTS')
-ALLOWED_HOSTS = (
-    [host.strip() for host in configured_hosts.split(',') if host.strip()]
-    if configured_hosts
-    else ['localhost', '127.0.0.1', *local_network_hosts()]
-)
+ALLOWED_HOSTS = [host.strip() for host in os.getenv('DJANGO_ALLOWED_HOSTS', '').split(',') if host.strip()]
+if not ALLOWED_HOSTS and DEBUG:
+    ALLOWED_HOSTS = ['localhost', '127.0.0.1', *local_network_hosts()]
+render_hostname = os.getenv('RENDER_EXTERNAL_HOSTNAME', '').strip()
+if render_hostname and render_hostname not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(render_hostname)
 
 
 # Application definition
@@ -243,11 +251,9 @@ if all((SUPABASE_STORAGE_ENDPOINT, SUPABASE_STORAGE_ACCESS_KEY_ID, SUPABASE_STOR
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 # React/Vite development server and the deployed frontend.
-CORS_ALLOWED_ORIGINS = [
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
-    'https://malvinoluxe.vercel.app',
-]
+CORS_ALLOWED_ORIGINS = ['https://malvinoluxe.vercel.app']
+if DEBUG:
+    CORS_ALLOWED_ORIGINS.extend(['http://localhost:5173', 'http://127.0.0.1:5173'])
 configured_cors_origins = os.getenv('CORS_ALLOWED_ORIGINS', '')
 CORS_ALLOWED_ORIGINS.extend(
     origin.strip()
@@ -263,7 +269,7 @@ CSRF_TRUSTED_ORIGINS = [
 ]
 CORS_ALLOWED_ORIGIN_REGEXES = [
     r'^http://(?:localhost|127\.0\.0\.1|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}):5173$',
-]
+] if DEBUG else []
 
 # Keep API endpoints protected by default. Public endpoints can opt into AllowAny.
 REST_FRAMEWORK = {

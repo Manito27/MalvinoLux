@@ -1,6 +1,9 @@
 import json
+import logging
+from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
+import stripe
 from django.http import HttpResponse
 from django.db import transaction
 from django.conf import settings
@@ -16,8 +19,16 @@ from rest_framework.views import APIView
 from rest_framework.viewsets import GenericViewSet, ReadOnlyModelViewSet
 from rest_framework.decorators import action
 
+from . import stripe_checkout
+from .fulfillment import (
+    MANUAL_PAYMENT_METHODS,
+    approve_manual_payment,
+    cancel_unpaid_order,
+    confirm_payment,
+    fail_payment,
+)
 from .models import Cart, CartItem, Category, Customer, Order, OrderItem, Payment, Product
-from .paysuite import PAYSUITE_METHODS, PaySuiteError, create_payment_request, is_valid_webhook_signature
+from .paysuite import PAYSUITE_METHODS, PaySuiteError, create_payment_request, is_paysuite_configured, is_valid_webhook_signature
 from .receipts import build_payment_invoice
 from .serializers import (
     CartItemSerializer,
@@ -33,13 +44,10 @@ from .serializers import (
     get_user_role,
 )
 
-MANUAL_PAYMENT_METHODS = (
-    Payment.Method.BANK_TRANSFER,
-    Payment.Method.CASH,
-)
+logger = logging.getLogger(__name__)
+MAX_ORDER_TOTAL = Decimal('9999999999.99')
 
 TEST_PAYMENT_METHODS = (
-    Payment.Method.VISA,
     Payment.Method.MBWAY,
     Payment.Method.PAYPAL,
     Payment.Method.APPLE_PAY,
@@ -79,10 +87,18 @@ def get_customer(user):
 
 
 def get_active_cart(customer):
-    cart = Cart.objects.filter(customer=customer, status=Cart.Status.ACTIVE).order_by('-updated_at').first()
-    if cart is None:
-        cart = Cart.objects.create(customer=customer)
-    return cart
+    carts = Cart.objects.filter(customer=customer, status=Cart.Status.ACTIVE).order_by('-updated_at', '-pk')
+    cart = carts.first()
+    if cart is not None:
+        return cart
+    with transaction.atomic():
+        Customer.objects.select_for_update().get(pk=customer.pk)
+        return carts.first() or Cart.objects.create(customer=customer)
+
+
+def require_editable_cart(cart):
+    if stripe_checkout.pending_payment(cart):
+        raise ValidationError({'detail': 'Conclui ou cancela o pagamento Stripe antes de alterar o saco.'})
 
 
 def get_account_data(user):
@@ -112,12 +128,15 @@ class PaymentOptionsView(APIView):
     authentication_classes = []
 
     def get(self, request):
-        methods = [
-            Payment.Method.MPESA,
-            Payment.Method.EMOLA,
-            Payment.Method.CREDIT_CARD,
-            *MANUAL_PAYMENT_METHODS,
-        ]
+        paysuite_enabled = is_paysuite_configured()
+        stripe_enabled = stripe_checkout.is_configured()
+        methods = list(MANUAL_PAYMENT_METHODS)
+        if not settings.STORE_BANK_TRANSFER_ACCOUNT:
+            methods.remove(Payment.Method.BANK_TRANSFER)
+        if paysuite_enabled:
+            methods.extend(PAYSUITE_METHODS)
+        if stripe_enabled:
+            methods.append(Payment.Method.VISA)
         if settings.PAYMENTS_TEST_MODE:
             methods.extend(TEST_PAYMENT_METHODS)
         return Response({
@@ -125,7 +144,9 @@ class PaymentOptionsView(APIView):
             'bank_transfer_account': settings.STORE_BANK_TRANSFER_ACCOUNT,
             'test_mode': settings.PAYMENTS_TEST_MODE,
             'test_methods_enabled': settings.PAYMENTS_TEST_MODE,
-            'paysuite_enabled': bool(settings.PAYSUITE_API_TOKEN),
+            'paysuite_enabled': paysuite_enabled,
+            'stripe_enabled': stripe_enabled,
+            'stripe_test_mode': stripe_enabled and stripe_checkout.is_test_mode(),
             'methods': methods,
         })
 
@@ -144,7 +165,7 @@ class ProductViewSet(ReadOnlyModelViewSet):
     ordering = ('name',)
 
     def get_queryset(self):
-        queryset = Product.objects.filter(is_active=True).select_related('category')
+        queryset = Product.objects.filter(is_active=True, category__is_active=True).select_related('category')
         category = self.request.query_params.get('category')
         if category:
             queryset = queryset.filter(category__slug=category)
@@ -167,7 +188,19 @@ class AdminProductViewSet(viewsets.ModelViewSet):
     ordering_fields = ('name', 'price', 'stock', 'created_at')
 
     @transaction.atomic
+    def perform_update(self, serializer):
+        instance = Product.objects.select_for_update().get(pk=serializer.instance.pk)
+        expected_stock = serializer.validated_data.pop('expected_stock', None)
+        if 'stock' in serializer.validated_data and expected_stock is not None and expected_stock != instance.stock:
+            raise ValidationError({'stock': 'O stock foi alterado. Atualiza o artigo antes de ajustar a quantidade.'})
+        serializer.instance = instance
+        super().perform_update(serializer)
+
+    @transaction.atomic
     def perform_destroy(self, instance):
+        instance = Product.objects.select_for_update().get(pk=instance.pk)
+        if instance.order_items.filter(order__stock_state=Order.StockState.RESERVED).exists():
+            raise ValidationError({'detail': 'Este artigo tem stock reservado. Fecha as encomendas pendentes antes de o apagar.'})
         # Remove saved basket lines first; completed orders retain their snapshot
         # through OrderItem.product_name and OrderItem.unit_price.
         image_name = instance.image.name if instance.image else None
@@ -194,6 +227,30 @@ class AdminOrderViewSet(viewsets.ModelViewSet):
     search_fields = ('order_number', 'customer__name', 'customer__user__email')
     ordering_fields = ('created_at', 'total', 'status')
 
+    @transaction.atomic
+    def perform_update(self, serializer):
+        order = Order.objects.select_for_update().get(pk=serializer.instance.pk)
+        serializer.instance = order
+        next_status = serializer.validated_data.get('status', order.status)
+        if next_status != order.status:
+            if order.status == Order.Status.CANCELLED:
+                raise ValidationError({'detail': 'As encomendas canceladas ficam encerradas.'})
+            confirmed = order.payments.filter(status=Payment.Status.CONFIRMED).exists()
+            if next_status == Order.Status.CANCELLED:
+                if confirmed:
+                    raise ValidationError({'detail': 'A encomenda tem um pagamento confirmado. O cancelamento exige a reconciliação do reembolso.'})
+                pending = order.payments.filter(status=Payment.Status.PENDING)
+                if pending.exclude(provider='manual', method__in=MANUAL_PAYMENT_METHODS).exists():
+                    raise ValidationError({'detail': 'Aguarda a confirmação ou o cancelamento do pagamento online.'})
+                pending.update(
+                    status=Payment.Status.FAILED, failure_reason='Encomenda cancelada pelo administrador.',
+                    paid_at=None, updated_at=timezone.now(),
+                )
+                cancel_unpaid_order(order)
+            elif next_status != Order.Status.PENDING and not confirmed:
+                raise ValidationError({'detail': 'Confirma o pagamento antes de avançar a encomenda.'})
+        super().perform_update(serializer)
+
 
 class AdminPaymentViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = Payment.objects.select_related('order__customer__user').all()
@@ -204,20 +261,8 @@ class AdminPaymentViewSet(viewsets.ReadOnlyModelViewSet):
     ordering_fields = ('created_at', 'amount', 'status')
 
     @action(detail=True, methods=['post'], url_path='approve-cash')
-    @transaction.atomic
     def approve_cash(self, request, pk=None):
-        payment = self.get_object()
-        if payment.method not in (Payment.Method.CASH, Payment.Method.BANK_TRANSFER):
-            raise ValidationError({'detail': 'Apenas pagamentos manuais podem ser aprovados.'})
-        if payment.status != Payment.Status.PENDING:
-            raise ValidationError({'detail': 'Este pagamento já não está pendente.'})
-
-        payment.status = Payment.Status.CONFIRMED
-        payment.paid_at = timezone.now()
-        payment.save(update_fields=('status', 'paid_at', 'updated_at'))
-        if payment.order.status == Order.Status.PENDING:
-            payment.order.status = Order.Status.PROCESSING
-            payment.order.save(update_fields=('status', 'updated_at'))
+        payment = approve_manual_payment(self.get_object())
         return Response(PaymentSerializer(payment).data)
 
     @action(detail=True, methods=['post'], url_path='approve-manual')
@@ -281,7 +326,12 @@ class CurrentCartView(RetrieveAPIView):
     permission_classes = [IsAuthenticated, IsStoreCustomer]
 
     def get_object(self):
-        return get_active_cart(get_customer(self.request.user))
+        customer = Customer.objects.select_for_update().get(pk=get_customer(self.request.user).pk)
+        return get_active_cart(customer)
+
+    @transaction.atomic
+    def get(self, request, *args, **kwargs):
+        return super().get(request, *args, **kwargs)
 
 
 class CartItemViewSet(
@@ -296,7 +346,28 @@ class CartItemViewSet(
     http_method_names = ('get', 'post', 'patch', 'delete', 'head', 'options')
 
     def get_cart(self):
-        return get_active_cart(get_customer(self.request.user))
+        if not hasattr(self, 'cart'):
+            self.cart = get_active_cart(get_customer(self.request.user))
+        return self.cart
+
+    def lock_editable_cart(self):
+        Customer.objects.select_for_update().get(pk=get_customer(self.request.user).pk)
+        require_editable_cart(self.get_cart())
+
+    @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        self.lock_editable_cart()
+        return super().create(request, *args, **kwargs)
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        self.lock_editable_cart()
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        self.lock_editable_cart()
+        return super().destroy(request, *args, **kwargs)
 
     def get_queryset(self):
         return CartItem.objects.filter(cart=self.get_cart()).select_related('product', 'product__category')
@@ -407,7 +478,7 @@ class CustomerOrdersView(APIView):
         )
 
 
-class PaySuiteCustomerOrdersView(APIView):
+class CheckoutOrdersView(APIView):
     permission_classes = [IsAuthenticated, IsStoreCustomer]
 
     def get(self, request):
@@ -415,42 +486,56 @@ class PaySuiteCustomerOrdersView(APIView):
         orders = Order.objects.filter(customer=customer).prefetch_related('items', 'payments').order_by('-created_at')
         return Response(OrderSerializer(orders, many=True).data)
 
-    def create_order(self, customer, checkout_data):
-        cart = get_active_cart(customer)
-        cart_items = list(
-            CartItem.objects.select_for_update()
-            .filter(cart=cart)
-            .select_related('product')
-        )
+    def create_order(self, customer, cart, checkout_data):
+        cart_items = list(CartItem.objects.filter(cart=cart))
         if not cart_items:
             raise ValidationError({'detail': 'O saco de compras está vazio.'})
 
+        products = {
+            product.pk: product for product in Product.objects.select_for_update(of=('self',))
+            .filter(pk__in=[item.product_id for item in cart_items]).select_related('category').order_by('pk')
+        }
+        if any(item.product_id not in products for item in cart_items):
+            raise ValidationError({'detail': 'Um artigo foi removido do catálogo. Atualiza o teu saco.'})
+        for item in cart_items:
+            item.product = products[item.product_id]
         unavailable = [
             {'product': item.product.name, 'available': item.product.stock, 'requested': item.quantity}
             for item in cart_items
-            if item.quantity > item.product.stock or not item.product.is_active
+            if item.quantity > item.product.stock or not item.product.is_active or not item.product.category.is_active
         ]
         if unavailable:
             raise ValidationError({'items': unavailable, 'detail': 'Revê os artigos e o stock no teu saco.'})
 
         method = checkout_data['method']
         is_test_payment = method in TEST_PAYMENT_METHODS
+        is_stripe_payment = method == Payment.Method.VISA
+        reserves_stock = not (is_test_payment or (is_stripe_payment and stripe_checkout.is_test_mode()))
         if is_test_payment:
             provider = 'test'
             payment_status = Payment.Status.TEST_PAID
             paid_at = timezone.now()
             reference_prefix = 'MLT-'
         else:
-            provider = 'manual' if method in MANUAL_PAYMENT_METHODS else 'paysuite'
+            provider = 'manual'
+            if is_stripe_payment:
+                provider = stripe_checkout.PROVIDER
+            elif method in PAYSUITE_METHODS:
+                provider = 'paysuite'
             payment_status = Payment.Status.PENDING
             paid_at = None
             reference_prefix = 'ML'
 
-        subtotal = cart.subtotal
+        subtotal = sum(item.line_total for item in cart_items)
+        if subtotal > MAX_ORDER_TOTAL:
+            raise ValidationError({'detail': 'O total excede o limite de uma encomenda. Reduz a quantidade de artigos.'})
+        if is_stripe_payment and (subtotal <= 0 or len(cart_items) > 100):
+            raise ValidationError({'detail': 'O pagamento Stripe requer um total positivo e até 100 artigos distintos.'})
         order = Order.objects.create(
             customer=customer,
-            order_number=f"ML{timezone.now():%y%m%d}{uuid4().hex[:6].upper()}",
+            order_number=f"ML{timezone.now():%y%m%d}{uuid4().hex[:16].upper()}",
             status=Order.Status.PENDING,
+            stock_state=Order.StockState.RESERVED if reserves_stock else Order.StockState.UNTRACKED,
             subtotal=subtotal,
             delivery_fee=0,
             total=subtotal,
@@ -460,7 +545,7 @@ class PaySuiteCustomerOrdersView(APIView):
                 else checkout_data.get('notes', '')
             ),
         )
-        OrderItem.objects.bulk_create([
+        order_items = OrderItem.objects.bulk_create([
             OrderItem(
                 order=order,
                 product=item.product,
@@ -470,8 +555,15 @@ class PaySuiteCustomerOrdersView(APIView):
             )
             for item in cart_items
         ])
+        if reserves_stock:
+            now = timezone.now()
+            for item in cart_items:
+                item.product.stock -= item.quantity
+                item.product.updated_at = now
+            Product.objects.bulk_update(products.values(), ('stock', 'updated_at'))
         payment = Payment.objects.create(
             order=order,
+            checkout_cart=cart if is_stripe_payment else None,
             reference=f"{reference_prefix}{uuid4().hex[:18].upper()}",
             method=method,
             provider=provider,
@@ -480,7 +572,14 @@ class PaySuiteCustomerOrdersView(APIView):
             paid_at=paid_at,
         )
 
-        if not is_test_payment and method not in MANUAL_PAYMENT_METHODS:
+        if is_stripe_payment:
+            session = stripe_checkout.create_checkout_session(payment, order, order_items)
+            payment.provider_payment_id = session['id']
+            payment.checkout_url = session['url']
+            payment.save(update_fields=('provider_payment_id', 'checkout_url', 'updated_at'))
+            return order, payment
+
+        if method in PAYSUITE_METHODS:
             provider_data = create_payment_request(payment, order)
             payment.provider_payment_id = provider_data['id']
             payment.checkout_url = provider_data['checkout_url']
@@ -494,72 +593,158 @@ class PaySuiteCustomerOrdersView(APIView):
         checkout = OrderCheckoutSerializer(data=request.data)
         checkout.is_valid(raise_exception=True)
         method = checkout.validated_data['method']
+        if method == Payment.Method.VISA and not stripe_checkout.is_configured():
+            return Response(
+                {'detail': 'O pagamento por Stripe ainda não está configurado.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         if method in TEST_PAYMENT_METHODS and not settings.PAYMENTS_TEST_MODE:
             return Response(
                 {'detail': 'Este método só está disponível em modo de teste.'},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-        if method not in MANUAL_PAYMENT_METHODS + TEST_PAYMENT_METHODS and method not in PAYSUITE_METHODS:
-            raise ValidationError({'method': 'Escolhe M-Pesa, e-Mola, cartão, transferência bancária ou dinheiro físico.'})
+        if method == Payment.Method.BANK_TRANSFER and not settings.STORE_BANK_TRANSFER_ACCOUNT:
+            raise ValidationError({'detail': 'A transferência bancária está indisponível.'})
+        if method not in (*MANUAL_PAYMENT_METHODS, *TEST_PAYMENT_METHODS, *PAYSUITE_METHODS, Payment.Method.VISA):
+            raise ValidationError({'method': 'Escolhe um método disponível no checkout.'})
 
         customer = get_customer(request.user)
         try:
             with transaction.atomic():
-                order, payment = self.create_order(customer, checkout.validated_data)
-        except PaySuiteError as error:
+                customer = Customer.objects.select_for_update().get(pk=customer.pk)
+                cart = get_active_cart(customer)
+                payment = stripe_checkout.pending_payment(cart)
+                if payment and method != Payment.Method.VISA:
+                    return Response(
+                        {'detail': 'Conclui ou cancela o pagamento Stripe antes de escolher outro método.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                created = payment is None
+                if created:
+                    order, payment = self.create_order(customer, cart, checkout.validated_data)
+                else:
+                    order = payment.order
+        except (PaySuiteError, stripe_checkout.StripeCheckoutError) as error:
             return Response({'detail': str(error)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         order = Order.objects.select_related('customer__user').prefetch_related('items', 'payments').get(pk=order.pk)
         response_data = OrderSerializer(order).data
         response_data['checkout_url'] = payment.checkout_url
         response_data['requires_admin_approval'] = payment.method in MANUAL_PAYMENT_METHODS
-        return Response(response_data, status=status.HTTP_201_CREATED)
+        return Response(response_data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+
+class StripeOrderPaymentView(APIView):
+    permission_classes = [IsAuthenticated, IsStoreCustomer]
+
+    def post(self, request, order_id):
+        checkout_action = request.data.get('action', 'refresh')
+        if checkout_action not in ('refresh', 'cancel'):
+            raise ValidationError({'action': 'Escolhe refresh ou cancel.'})
+        payment = Payment.objects.select_related('order').filter(
+            order_id=order_id, order__customer=get_customer(request.user), provider=stripe_checkout.PROVIDER,
+        ).first()
+        if payment is None:
+            raise NotFound('O pagamento Stripe desta encomenda não foi encontrado.')
+        if payment.status == Payment.Status.PENDING:
+            try:
+                session = stripe_checkout.get_checkout_session(payment, cancel=checkout_action == 'cancel')
+                payment = stripe_checkout.apply_checkout_session(payment, session)
+            except stripe_checkout.StripeCheckoutError as error:
+                return Response({'detail': str(error)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        return Response(PaymentSerializer(payment).data)
+
+
+class StripeWebhookView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        if not settings.STRIPE_WEBHOOK_SECRET:
+            return Response(status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        try:
+            event = stripe.Webhook.construct_event(
+                request.body, request.headers.get('Stripe-Signature', ''), settings.STRIPE_WEBHOOK_SECRET,
+            )
+        except (ValueError, stripe.SignatureVerificationError):
+            return Response({'detail': 'Evento ou assinatura Stripe inválidos.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if event.type in stripe_checkout.SESSION_EVENTS:
+            session = event.data.object
+            payment = Payment.objects.select_related('order').filter(
+                provider=stripe_checkout.PROVIDER,
+                reference=session.get('client_reference_id'),
+                provider_payment_id=session.get('id'),
+            ).first()
+            if payment:
+                try:
+                    stripe_checkout.apply_checkout_session(payment, session, event_type=event.type)
+                except stripe_checkout.StripeCheckoutError as error:
+                    return Response({'detail': str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'status': 'ok'})
 
 
 class PaySuiteWebhookView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
 
+    @transaction.atomic
     def post(self, request):
         signature = request.headers.get('X-Signature', '')
         if not is_valid_webhook_signature(request.body, signature):
             return Response({'detail': 'Assinatura inválida.'}, status=status.HTTP_401_UNAUTHORIZED)
 
         try:
-            payload = json.loads(request.body.decode('utf-8'))
+            payload = json.loads(request.body.decode('utf-8'), parse_float=Decimal)
         except (UnicodeDecodeError, json.JSONDecodeError):
             return Response({'detail': 'Payload inválido.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        if not isinstance(payload, dict):
+            raise ValidationError({'detail': 'Payload PaySuite inválido.'})
         event = payload.get('event')
-        data = payload.get('data') or {}
+        if event not in ('payment.success', 'payment.failed'):
+            return Response({'status': 'ignored'})
+        data = payload.get('data')
+        if not isinstance(data, dict):
+            raise ValidationError({'detail': 'Dados PaySuite inválidos.'})
         provider_payment_id = str(data.get('id') or '').strip()
         reference = str(data.get('reference') or '').strip()
-        payment = None
-        if provider_payment_id:
-            payment = Payment.objects.select_related('order').filter(
-                provider='paysuite',
-                provider_payment_id=provider_payment_id,
-            ).first()
-        if payment is None and reference:
-            payment = Payment.objects.select_related('order').filter(provider='paysuite', reference=reference).first()
+        if not provider_payment_id or len(provider_payment_id) > 100 or not reference:
+            raise ValidationError({'detail': 'Identificadores PaySuite inválidos.'})
+        payment = Payment.objects.filter(provider='paysuite', reference=reference).first()
         if payment is None:
             return Response({'status': 'ignored'})
+        order = Order.objects.select_for_update().get(pk=payment.order_id)
+        payment.refresh_from_db()
+        payment.order = order
+        try:
+            amount = Decimal(str(data.get('amount')))
+        except InvalidOperation as error:
+            raise ValidationError({'detail': 'Valor PaySuite inválido.'}) from error
+        currency = str(data.get('currency') or payment.currency).upper()
+        if (
+            (payment.provider_payment_id and payment.provider_payment_id != provider_payment_id)
+            or not amount.is_finite() or amount != payment.amount or currency != payment.currency
+        ):
+            logger.warning('Evento PaySuite divergente para o pagamento %s.', payment.pk)
+            raise ValidationError({'detail': 'O evento PaySuite não corresponde ao pagamento.'})
 
+        if payment.status != Payment.Status.PENDING:
+            if event == 'payment.success' and payment.status == Payment.Status.FAILED:
+                logger.warning('Confirmação PaySuite recebida para o pagamento encerrado %s.', payment.pk)
+                return Response({'detail': 'O pagamento encerrado requer verificação.'}, status=status.HTTP_409_CONFLICT)
+            return Response({'status': 'ok'})
+        if not payment.provider_payment_id:
+            payment.provider_payment_id = provider_payment_id
+            payment.save(update_fields=('provider_payment_id', 'updated_at'))
         if event == 'payment.success':
-            payment.status = Payment.Status.CONFIRMED
-            payment.paid_at = timezone.now()
-            payment.failure_reason = ''
-            payment.save(update_fields=('status', 'paid_at', 'failure_reason', 'updated_at'))
-            if payment.order.status == Order.Status.PENDING:
-                payment.order.status = Order.Status.PROCESSING
-                payment.order.save(update_fields=('status', 'updated_at'))
-        elif event == 'payment.failed':
-            payment.status = Payment.Status.FAILED
-            payment.paid_at = None
-            payment.failure_reason = str(
+            confirm_payment(payment)
+        else:
+            reason = str(
                 data.get('message') or data.get('reason') or data.get('error') or 'Pagamento rejeitado pelo PaySuite.'
             )[:5000]
-            payment.save(update_fields=('status', 'paid_at', 'failure_reason', 'updated_at'))
+            fail_payment(payment, reason)
 
         return Response({'status': 'ok'})
 

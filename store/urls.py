@@ -9,6 +9,7 @@ from .views import (
     AdminProductViewSet,
     CategoryViewSet,
     CartItemViewSet,
+    CheckoutOrdersView,
     CurrentAccountView,
     CurrentCartView,
     CustomerOrderInvoiceView,
@@ -17,9 +18,10 @@ from .views import (
     LoginView,
     LogoutView,
     PaymentOptionsView,
-    PaySuiteCustomerOrdersView,
     PaySuiteWebhookView,
     ProductViewSet,
+    StripeOrderPaymentView,
+    StripeWebhookView,
 )
 
 
@@ -40,9 +42,11 @@ urlpatterns = [
     path('auth/logout/', LogoutView.as_view(), name='logout'),
     path('auth/me/', CurrentAccountView.as_view(), name='current-account'),
     path('cart/', CurrentCartView.as_view(), name='current-cart'),
-    path('orders/', PaySuiteCustomerOrdersView.as_view(), name='customer-orders'),
+    path('orders/', CheckoutOrdersView.as_view(), name='customer-orders'),
     path('orders/<int:order_id>/invoice/', CustomerOrderInvoiceView.as_view(), name='customer-order-invoice'),
+    path('orders/<int:order_id>/stripe/', StripeOrderPaymentView.as_view(), name='stripe-order-payment'),
     path('payments/options/', PaymentOptionsView.as_view(), name='payment-options'),
     path('payments/paysuite/webhook/', PaySuiteWebhookView.as_view(), name='paysuite-webhook'),
+    path('payments/stripe/webhook/', StripeWebhookView.as_view(), name='stripe-webhook'),
     path('', include(router.urls)),
 ]

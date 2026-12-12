@@ -98,7 +98,69 @@ python -m pip install -r requirements.txt
 python manage.py migrate
 ```
 
+Aplica a migração `0010_order_stock_state` na base configurada para o serviço
+antes de publicar a versão que reserva stock. A reserva aplica-se a pedidos reais.
+O stock reservado passa a vendido quando a cobrança é confirmada e volta a
+ficar disponível se o pagamento falhar ou a encomenda pendente for cancelada.
+Para dinheiro e transferência, o painel de administração permite confirmar
+o recebimento ou cancelar a encomenda pendente. Um pagamento em modo de teste
+fica marcado como **Pago de teste**.
+
 O PaySuite não disponibiliza sandbox; usa uma conta empresarial e testa com cuidado antes de publicar.
+
+## Pagamentos Visa com Stripe
+
+O checkout **Cartão Visa** abre uma página hospedada pela Stripe e cobra em meticais (MZN).
+A Stripe disponibiliza o tipo de pagamento `card`, que aceita Visa e pode aceitar outras bandeiras
+conforme a conta. O backend confirma o valor e a moeda da sessão antes de atualizar a encomenda.
+O cliente pode retomar ou cancelar a sessão pelo saco de compras. Se a sessão expirar,
+o saco fica disponível para um novo pagamento.
+
+Instala as dependências no ambiente virtual e aplica a migração no ambiente que vai receber pagamentos.
+
+```powershell
+python -m pip install -r requirements.txt
+python manage.py migrate
+```
+
+Para testar localmente, inicia o Django em `127.0.0.1:8000` e o Vite em
+`http://localhost:5173`. Usa uma base de dados de teste. Para SQLite, deixa
+`DATABASE_URL` vazia no `.env` do Django. O sandbox local confirma o pagamento
+ao regressar do Checkout e funciona sem a Stripe CLI.
+
+```env
+DJANGO_DEBUG=true
+STRIPE_SECRET_KEY=sk_test_…
+STRIPE_RETURN_URL=http://localhost:5173/
+```
+
+Reinicia o Django após alterar o `.env`. Com um produto no saco, escolhe **Cartão Visa**,
+clica no botão **Pagar** para abrir o formulário hospedado pela Stripe e usa o
+[cartão de teste Visa da Stripe](https://docs.stripe.com/testing#cards),
+`4242 4242 4242 4242`, com uma data futura e um CVC de três dígitos.
+O sandbox regista **Pago de teste**. A encomenda só passa a processamento
+automático com um pagamento confirmado no modo live.
+
+No Render, configura `STRIPE_SECRET_KEY` e `STRIPE_WEBHOOK_SECRET` com as
+credenciais do mesmo ambiente e define
+`STRIPE_RETURN_URL=https://malvinoluxe.vercel.app/` ou o URL público da loja.
+Cria um webhook de eventos da conta no Dashboard Stripe com eventos snapshot e seleciona os quatro
+eventos abaixo.
+
+- `checkout.session.completed`
+- `checkout.session.async_payment_succeeded`
+- `checkout.session.async_payment_failed`
+- `checkout.session.expired`
+
+Aponta o webhook para
+`https://malvinolux.onrender.com/api/v1/payments/stripe/webhook/`.
+Guarda o segredo de assinatura desse endpoint no Render. O frontend só precisa
+do URL da API Django em `VITE_API_BASE_URL` quando o endereço for diferente do padrão.
+
+MZN é uma [moeda de cobrança suportada](https://docs.stripe.com/currencies).
+Confirma a [disponibilidade na jurisdição da empresa](https://stripe.com/global)
+antes de ativar pagamentos reais. Moçambique não consta da lista pública de países
+com abertura direta de conta Stripe Payments.
 
 ## Abrir noutros dispositivos da rede local
 
