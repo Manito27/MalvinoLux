@@ -30,6 +30,10 @@ python manage.py createsuperuser
 
 O `.env` está excluído do Git. A ligação usa SSL e o Django continua a usar SQLite quando `DATABASE_URL` está vazia.
 
+No Render, um endereço do pooler partilhado do Supabase na porta 5432 é usado em modo
+transação na porta 6543. O Django liberta a ligação no fim de cada pedido e desativa
+cursores de servidor e prepared statements nesse modo.
+
 ## Guardar imagens no Supabase Storage
 
 O campo `Product.image` continua a funcionar com o painel Django. Para enviar os ficheiros para o Supabase Storage, cria o bucket `products`, ativa o protocolo S3 em `Storage > Configuration` e gera as chaves S3. Preenche no `.env` as variáveis `SUPABASE_STORAGE_*` do exemplo. As chaves S3 devem ficar apenas no backend, porque têm acesso de servidor.

@@ -148,13 +148,15 @@ WSGI_APPLICATION = 'config.wsgi.application'
 DATABASE_URL = os.getenv('DATABASE_URL', '').strip()
 
 if DATABASE_URL:
-    DATABASES = {
-        'default': dj_database_url.parse(
-            DATABASE_URL,
-            conn_max_age=600,
-            ssl_require=True,
-        )
-    }
+    database = dj_database_url.parse(DATABASE_URL, conn_max_age=600, ssl_require=True)
+    if database['HOST'].endswith('.pooler.supabase.com'):
+        database['CONN_MAX_AGE'] = 0
+        if is_render and str(database['PORT'] or 5432) == '5432':
+            database['PORT'] = 6543
+        if str(database['PORT']) == '6543':
+            database['DISABLE_SERVER_SIDE_CURSORS'] = True
+            database['OPTIONS']['prepare_threshold'] = None
+    DATABASES = {'default': database}
 else:
     DATABASES = {
         'default': {
