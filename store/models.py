@@ -6,7 +6,7 @@ from django.db import models
 from django.utils.text import slugify
 
 
-CURRENCY_CODE = 'MZN'
+CURRENCY_CODE = 'EUR'
 
 
 class TimestampedModel(models.Model):
@@ -82,8 +82,9 @@ class Product(TimestampedModel):
         max_digits=12,
         decimal_places=2,
         validators=[MinValueValidator(Decimal('0.00'))],
-        help_text='Preço em meticais (MZN).',
+        help_text='Preço em euros (EUR).',
     )
+    price_currency = models.CharField(max_length=3, default=CURRENCY_CODE, editable=False)
     image = models.ImageField(upload_to='products/%Y/%m/', blank=True, null=True)
     image_url = models.URLField(max_length=1000, blank=True)
     alt = models.CharField(max_length=240, blank=True)

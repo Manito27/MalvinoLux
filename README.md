@@ -75,21 +75,23 @@ Durante o desenvolvimento, o frontend chama `/api/v1` e `/media` no mesmo host. 
 
 O acesso de administrador usa uma conta Django marcada como `is_staff`. Cria essa conta com `python manage.py createsuperuser`; as credenciais de demonstracao antigas do frontend ja nao autenticam.
 
-## Pagamentos PaySuite e dinheiro físico
+## Preços e pagamentos em euros
 
-O checkout aceita M-Pesa, e-Mola e cartão bancário através do PaySuite. O backend cria o pagamento, guarda o `checkout_url` e redireciona o cliente para o checkout seguro. Depois, o PaySuite chama o webhook assinado em `/api/v1/payments/paysuite/webhook/`; só pagamentos confirmados disponibilizam a factura PDF.
+O catálogo, as novas encomendas e as novas facturas usam EUR. A migração `0012_catalogue_euro`
+converte os preços do catálogo uma vez, à [taxa média de referência](https://www.bancomoc.mz/media/j2gpkm4i/taxas-de-c%C3%A2mbio-de-refer%C3%AAncia-15h30_11122026.pdf)
+de 11 de dezembro de 2026 do Banco de Moçambique, de 69,16 MZN por EUR. As encomendas
+e os pagamentos anteriores conservam os valores e a moeda originais.
 
-Para dinheiro físico, o cliente regista a encomenda como pendente. No painel administrativo, abre `Pagamentos` e clica em `Aprovar dinheiro` depois de receber o valor. A encomenda passa a processamento e a factura fica disponível no histórico do cliente.
+Aplica `python manage.py migrate` antes de servir a versão em EUR. Em produção, coordena a
+troca com a suspensão do checkout da versão anterior, que ainda interpreta os preços em MZN.
 
-No `.env` do backend, configura as credenciais fornecidas pela conta empresarial PaySuite:
+Para receber transferências bancárias em EUR, define `STORE_EUR_BANK_TRANSFER_ACCOUNT`
+com uma conta que aceite essa moeda. Os pagamentos em dinheiro e por transferência ficam
+pendentes até o administrador confirmar o recebimento no painel. Após confirmação, a encomenda
+passa a processamento e a factura fica disponível no histórico do cliente.
 
-```env
-PAYSUITE_API_URL=https://paysuite.tech/api/v1
-PAYSUITE_API_TOKEN=token_do_paysuite
-PAYSUITE_WEBHOOK_SECRET=segredo_do_webhook
-PAYSUITE_WEBHOOK_URL=https://malvinolux.onrender.com/api/v1/payments/paysuite/webhook/
-PAYSUITE_RETURN_URL=https://malvinoluxe.vercel.app/?payment=complete
-```
+O PaySuite fica disponível para reconciliar pagamentos anteriores em MZN pelo webhook assinado
+em `/api/v1/payments/paysuite/webhook/`. As novas encomendas em EUR usam os métodos disponíveis no checkout.
 
 Depois de instalar as dependências, executa a migração:
 
@@ -106,13 +108,12 @@ Para dinheiro e transferência, o painel de administração permite confirmar
 o recebimento ou cancelar a encomenda pendente. Um pagamento em modo de teste
 fica marcado como **Pago de teste**.
 
-O PaySuite não disponibiliza sandbox; usa uma conta empresarial e testa com cuidado antes de publicar.
-
 ## Pagamentos com Stripe
 
-O checkout **Cartão Visa** abre uma página hospedada pela Stripe e cobra em meticais (MZN).
+**Cartão Visa** e **Pagamento internacional** abrem uma página hospedada pela Stripe e cobram em EUR.
 A Stripe disponibiliza o tipo de pagamento `card`, que aceita Visa e pode aceitar outras bandeiras
-conforme a conta. O backend confirma o valor e a moeda da sessão antes de atualizar a encomenda.
+conforme a conta. O pagamento internacional apresenta os métodos elegíveis em EUR configurados na
+conta Stripe. O backend confirma o valor e a moeda da sessão antes de atualizar a encomenda.
 O cliente pode retomar ou cancelar a sessão pelo saco de compras. Se a sessão expirar,
 o saco fica disponível para um novo pagamento.
 
@@ -157,22 +158,8 @@ Aponta o webhook para
 Guarda o segredo de assinatura desse endpoint no Render. O frontend só precisa
 do URL da API Django em `VITE_API_BASE_URL` quando o endereço for diferente do padrão.
 
-MZN é uma [moeda de cobrança suportada](https://docs.stripe.com/currencies).
-Confirma a [disponibilidade na jurisdição da empresa](https://stripe.com/global)
-antes de ativar pagamentos reais. Moçambique não consta da lista pública de países
-com abertura direta de conta Stripe Payments.
-
-Para mostrar **Pagamento internacional**, define `STRIPE_SETTLEMENT_CURRENCY=eur` se o EUR
-for uma moeda de liquidação da tua conta. A Stripe permite que o cliente pague na moeda-base
-da sessão ou na moeda local quando elegível. O checkout usa uma [cotação da Stripe](https://docs.stripe.com/payments/currencies/localize-prices/fx-quotes-api)
-para calcular os preços na moeda-base da sessão e [Adaptive Pricing](https://docs.stripe.com/payments/currencies/localize-prices/adaptive-pricing.md?payment-ui=stripe-hosted)
-para os apresentar na moeda do cliente. Concede à chave restrita do backend acesso para criar
-cotações FX e sessões de Checkout. Ativa os métodos pretendidos nas [configurações da Stripe](https://dashboard.stripe.com/settings/payment_methods).
-A encomenda e a factura continuam denominadas em MZN. O pagamento directo em MZN está disponível
-através de **Cartão Visa**.
-
-Em sandbox, usa um cliente com um e-mail como `teste+location_PT@example.com` ou
-`teste+location_US@example.com` para simular a moeda e os métodos apresentados nesse país.
+Ativa os métodos pretendidos nas [configurações da Stripe](https://dashboard.stripe.com/settings/payment_methods).
+O checkout mantém EUR como moeda de cobrança em todos os países.
 
 ## Abrir noutros dispositivos da rede local
 

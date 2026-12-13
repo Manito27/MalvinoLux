@@ -9,6 +9,7 @@ from rest_framework import serializers
 
 from . import stripe_checkout
 from .models import (
+    CURRENCY_CODE,
     Cart,
     CartItem,
     Category,
@@ -40,7 +41,6 @@ class CategorySerializer(serializers.ModelSerializer):
 
 class ProductSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source='category.name', read_only=True)
-    price_currency = serializers.SerializerMethodField()
     status_label = serializers.CharField(read_only=True)
     expected_stock = serializers.IntegerField(min_value=0, required=False, write_only=True)
 
@@ -68,9 +68,6 @@ class ProductSerializer(serializers.ModelSerializer):
             'updated_at',
         )
         read_only_fields = ('id', 'slug', 'created_at', 'updated_at')
-
-    def get_price_currency(self, obj):
-        return 'MZN'
 
     def validate_image(self, image):
         if image and image.size > 5 * 1024 * 1024:
@@ -211,7 +208,7 @@ class CartSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_currency(self, obj):
-        return 'MZN'
+        return CURRENCY_CODE
 
     def get_stripe_checkout(self, obj):
         payment = stripe_checkout.pending_payment(obj)
@@ -222,6 +219,7 @@ class CartSerializer(serializers.ModelSerializer):
             'order_number': payment.order.order_number,
             'checkout_url': payment.checkout_url,
             'amount': f'{payment.amount:.2f}',
+            'currency': payment.currency,
         }
 
 
@@ -372,6 +370,7 @@ class PaymentSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         validated_data['reference'] = f"MLP-{uuid4().hex[:12].upper()}"
+        validated_data['currency'] = validated_data['order'].currency
         if validated_data.get('status') == Payment.Status.CONFIRMED:
             validated_data.setdefault('paid_at', timezone.now())
         return super().create(validated_data)

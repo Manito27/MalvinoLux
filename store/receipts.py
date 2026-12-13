@@ -111,15 +111,15 @@ def build_payment_invoice(order, payment):
     for item in order.items.all():
         description = (
             f'{item.product_name} x {item.quantity}  '
-            f'{item.unit_price:.2f} MZN/un.  {item.line_total:.2f} MZN'
+            f'{item.unit_price:.2f} {order.currency}/un.  {item.line_total:.2f} {order.currency}'
         )
         lines.extend(_wrap(description))
 
     lines.extend([
         '--------------------------------------------------------------------------',
-        f'Subtotal: {order.subtotal:.2f} MZN',
-        f'Entrega: {order.delivery_fee:.2f} MZN',
-        f'TOTAL PAGO: {payment.amount:.2f} MZN',
+        f'Subtotal: {order.subtotal:.2f} {order.currency}',
+        f'Entrega: {order.delivery_fee:.2f} {order.currency}',
+        f'TOTAL PAGO: {payment.amount:.2f} {payment.currency}',
         '',
         f'Metodo: {payment.get_method_display()}',
         f'Referencia do pagamento: {payment.reference}',

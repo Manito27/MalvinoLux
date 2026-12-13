@@ -13,7 +13,6 @@ from django.test import override_settings
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient, APITestCase
 
-from . import stripe_checkout
 from .models import Cart, CartItem, Category, Customer, Order, Payment, Product
 
 
@@ -26,7 +25,6 @@ WEBHOOK_SECRET = 'whsec_local_fixture'
     STRIPE_SECRET_KEY='sk_live_local_fixture',
     STRIPE_WEBHOOK_SECRET=WEBHOOK_SECRET,
     STRIPE_RETURN_URL='https://shop.example/?language=pt',
-    STRIPE_SETTLEMENT_CURRENCY='',
     PAYSUITE_API_TOKEN='',
     PAYMENTS_TEST_MODE=False,
 )
@@ -99,7 +97,8 @@ class StripeCheckoutTests(APITestCase):
     def test_checkout_uses_server_price_and_resumes_the_same_session(self):
         options = self.client.get('/api/v1/payments/options/').data
         self.assertIn('visa', options['methods'])
-        self.assertNotIn('stripe', options['methods'])
+        self.assertIn('stripe', options['methods'])
+        self.assertEqual(options['currency'], 'EUR')
         self.assertFalse(options['paysuite_enabled'])
         payment = self.checkout()
         self.item.product.refresh_from_db()
@@ -108,7 +107,7 @@ class StripeCheckoutTests(APITestCase):
         params = self.sessions.create.call_args.args[0]
         self.assertEqual(params['line_items'], [{
             'quantity': 2,
-            'price_data': {'currency': 'mzn', 'unit_amount': 12345, 'product_data': {'name': 'Casaco'}},
+            'price_data': {'currency': 'eur', 'unit_amount': 12345, 'product_data': {'name': 'Casaco'}},
         }])
         self.assertEqual(params['payment_method_types'], ['card'])
         self.assertEqual(params['adaptive_pricing'], {'enabled': False})
@@ -234,63 +233,36 @@ class StripeCheckoutTests(APITestCase):
         self.assertEqual(payment.status, Payment.Status.PENDING)
         self.sessions.create.assert_called_once()
 
-    @override_settings(STRIPE_SETTLEMENT_CURRENCY='eur')
-    @patch('store.stripe_checkout.stripe_client')
-    def test_international_checkout_uses_dynamic_methods_and_validates_the_settlement_amount(self, stripe_client):
-        quote_api = stripe_client.return_value.raw_request
-        quote_api.return_value.data = {
-            'to_currency': 'eur', 'rates': {'mzn': {'rate_details': {'base_rate': 0.014}}},
-        }
+    def test_international_checkout_uses_dynamic_methods_and_charges_in_eur(self):
         options = self.client.get('/api/v1/payments/options/').data
         self.assertIn('stripe', options['methods'])
         self.assertIn('visa', options['methods'])
         payment = self.checkout('stripe')
-        self.assertEqual((payment.currency, payment.amount), ('MZN', Decimal('246.90')))
-        self.assertEqual((payment.checkout_currency, payment.checkout_amount_minor), ('eur', 346))
-        quote_api.assert_called_once_with(
-            'post', '/v1/fx_quotes', stripe_version=stripe_checkout.FX_QUOTES_API_VERSION,
-            from_currencies=['mzn'], to_currency='eur', lock_duration='none',
-        )
+        self.assertEqual((payment.currency, payment.amount, payment.order.currency), ('EUR', Decimal('246.90'), 'EUR'))
+        self.assertEqual((payment.checkout_currency, payment.checkout_amount_minor), ('eur', 24690))
         params = self.sessions.create.call_args.args[0]
         self.assertNotIn('payment_method_types', params)
-        self.assertEqual(params['adaptive_pricing'], {'enabled': True})
+        self.assertEqual(params['adaptive_pricing'], {'enabled': False})
         self.assertEqual(params['line_items'], [{
             'quantity': 2,
-            'price_data': {'currency': 'eur', 'unit_amount': 173, 'product_data': {'name': 'Casaco'}},
+            'price_data': {'currency': 'eur', 'unit_amount': 12345, 'product_data': {'name': 'Casaco'}},
         }])
         self.sessions.retrieve.return_value = self.session(
             payment, status='open', payment_status='unpaid', url=payment.checkout_url,
         )
         self.assertEqual(self.client.post(self.orders_url, {'method': 'stripe'}, format='json').status_code, 200)
         self.assertEqual(self.client.post(self.orders_url, {'method': 'visa'}, format='json').status_code, 409)
-        quote_api.assert_called_once()
         self.sessions.create.assert_called_once()
 
         event = 'checkout.session.completed'
-        self.assertEqual(self.webhook(event, self.session(payment, amount_total=345)).status_code, 400)
+        self.assertEqual(self.webhook(event, self.session(payment, amount_total=24689)).status_code, 400)
         self.assertEqual(self.webhook(event, self.session(payment, payment_status='unpaid')).status_code, 200)
         payment.refresh_from_db()
         self.assertEqual(payment.status, Payment.Status.PENDING)
-        with override_settings(STRIPE_SETTLEMENT_CURRENCY='usd'):
-            self.assertEqual(self.webhook(
-                'checkout.session.async_payment_succeeded',
-                self.session(payment, presentment_details={'presentment_currency': 'usd', 'presentment_amount': 399}),
-            ).status_code, 200)
+        self.assertEqual(self.webhook('checkout.session.async_payment_succeeded', self.session(payment)).status_code, 200)
         payment.refresh_from_db()
         self.assertEqual(payment.status, Payment.Status.CONFIRMED)
         self.assertEqual(payment.order.status, Order.Status.PROCESSING)
-
-    @override_settings(STRIPE_SETTLEMENT_CURRENCY='eur')
-    @patch('store.stripe_checkout.stripe_client')
-    def test_quote_failure_preserves_the_cart_and_the_mzn_checkout(self, stripe_client):
-        stripe_client.return_value.raw_request.side_effect = stripe.APIConnectionError('offline')
-        response = self.client.post(self.orders_url, {'method': 'stripe'}, format='json')
-        self.assertEqual(response.status_code, 503)
-        self.assertFalse(Order.objects.exists())
-        self.sessions.create.assert_not_called()
-        self.item.product.refresh_from_db()
-        self.assertEqual(self.item.product.stock, 8)
-        self.assertEqual(self.checkout().checkout_currency, 'mzn')
 
     @override_settings(STRIPE_SECRET_KEY='', PAYMENTS_TEST_MODE=True)
     def test_visa_unavailable_without_credentials_even_in_simulation_mode(self):
@@ -340,16 +312,23 @@ class StripeCheckoutTests(APITestCase):
         response = self.client.get(f'{self.orders_url}{payment.order_id}/invoice/')
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.content.startswith(b'%PDF'))
+        self.assertIn(b'TOTAL PAGO: 246.90 EUR', response.content)
         self.assertEqual(self.client.get(self.cart_url).data['item_count'], 0)
 
-    def test_webhook_accepts_sessions_created_before_checkout_amounts_were_stored(self):
+    def test_legacy_mzn_session_can_still_be_confirmed_and_invoiced_in_mzn(self):
         payment = self.checkout()
+        Order.objects.filter(pk=payment.order_id).update(currency='MZN')
+        payment.currency = 'MZN'
         payment.checkout_currency = ''
         payment.checkout_amount_minor = None
-        payment.save(update_fields=('checkout_currency', 'checkout_amount_minor'))
+        payment.save(update_fields=('currency', 'checkout_currency', 'checkout_amount_minor'))
+        self.assertEqual(self.client.get(self.cart_url).data['stripe_checkout']['currency'], 'MZN')
         self.assertEqual(self.webhook('checkout.session.completed', self.session(payment)).status_code, 200)
         payment.refresh_from_db()
         self.assertEqual(payment.status, Payment.Status.CONFIRMED)
+        invoice = self.client.get(f'{self.orders_url}{payment.order_id}/invoice/')
+        self.assertEqual(invoice.status_code, 200)
+        self.assertIn(b'TOTAL PAGO: 246.90 MZN', invoice.content)
 
     def test_cancel_expires_remote_session_and_keeps_cart_items(self):
         payment = self.checkout()
@@ -383,16 +362,13 @@ class StripeCheckoutTests(APITestCase):
         self.assertEqual(response.data['payments'][0]['provider'], 'manual')
         self.assertEqual(self.client.get(self.cart_url).data['item_count'], 0)
 
-    @override_settings(PAYSUITE_API_TOKEN='paysuite_fixture')
-    def test_paysuite_checkout_still_converts_cart(self):
-        with patch('store.views.create_payment_request', return_value={
-            'id': 'paysuite_fixture', 'checkout_url': 'https://provider.example/checkout',
-        }) as request_payment:
-            response = self.client.post(self.orders_url, {'method': 'mpesa'}, format='json')
-        self.assertEqual(response.status_code, 201)
-        request_payment.assert_called_once()
-        self.assertEqual(response.data['checkout_url'], 'https://provider.example/checkout')
-        self.assertEqual(self.client.get(self.cart_url).data['item_count'], 0)
+    @override_settings(PAYSUITE_API_TOKEN='paysuite_fixture', PAYSUITE_WEBHOOK_SECRET='secret')
+    def test_paysuite_cannot_charge_the_eur_amount_in_meticais(self):
+        self.assertNotIn('mpesa', self.client.get('/api/v1/payments/options/').data['methods'])
+        response = self.client.post(self.orders_url, {'method': 'mpesa'}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Order.objects.exists())
+        self.assertEqual(self.client.get(self.cart_url).data['item_count'], 2)
         self.sessions.create.assert_not_called()
 
     def test_orders_cannot_be_reconciled_by_another_customer(self):

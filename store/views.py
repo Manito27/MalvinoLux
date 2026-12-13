@@ -27,7 +27,7 @@ from .fulfillment import (
     confirm_payment,
     fail_payment,
 )
-from .models import Cart, CartItem, Category, Customer, Order, OrderItem, Payment, Product
+from .models import CURRENCY_CODE, Cart, CartItem, Category, Customer, Order, OrderItem, Payment, Product
 from .paysuite import PAYSUITE_METHODS, PaySuiteError, create_payment_request, is_paysuite_configured, is_valid_webhook_signature
 from .receipts import build_payment_invoice
 from .serializers import (
@@ -128,7 +128,7 @@ class PaymentOptionsView(APIView):
     authentication_classes = []
 
     def get(self, request):
-        paysuite_enabled = is_paysuite_configured()
+        paysuite_enabled = is_paysuite_configured(CURRENCY_CODE)
         stripe_enabled = stripe_checkout.is_configured()
         methods = list(MANUAL_PAYMENT_METHODS)
         if not settings.STORE_BANK_TRANSFER_ACCOUNT:
@@ -136,14 +136,13 @@ class PaymentOptionsView(APIView):
         if paysuite_enabled:
             methods.extend(PAYSUITE_METHODS)
         if stripe_enabled:
-            methods.append(Payment.Method.VISA)
-            if stripe_checkout.localization_enabled():
-                methods.append(Payment.Method.STRIPE)
+            methods.extend(stripe_checkout.METHODS)
         if settings.PAYMENTS_TEST_MODE:
             methods.extend(TEST_PAYMENT_METHODS)
         return Response({
             'phone_transfer_number': settings.STORE_PAYMENT_PHONE,
             'bank_transfer_account': settings.STORE_BANK_TRANSFER_ACCOUNT,
+            'currency': CURRENCY_CODE,
             'test_mode': settings.PAYMENTS_TEST_MODE,
             'test_methods_enabled': settings.PAYMENTS_TEST_MODE,
             'paysuite_enabled': paysuite_enabled,
@@ -542,6 +541,7 @@ class CheckoutOrdersView(APIView):
             subtotal=subtotal,
             delivery_fee=0,
             total=subtotal,
+            currency=CURRENCY_CODE,
             notes=(
                 f'Pagamento simulado em modo de teste: {method}.'
                 if is_test_payment
@@ -571,6 +571,7 @@ class CheckoutOrdersView(APIView):
             method=method,
             provider=provider,
             amount=order.total,
+            currency=order.currency,
             status=payment_status,
             paid_at=paid_at,
         )
@@ -603,11 +604,8 @@ class CheckoutOrdersView(APIView):
                 {'detail': 'O pagamento por Stripe ainda não está configurado.'},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-        if method == Payment.Method.STRIPE and not stripe_checkout.localization_enabled():
-            return Response(
-                {'detail': 'O pagamento internacional ainda não está configurado.'},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
+        if method in PAYSUITE_METHODS and not is_paysuite_configured(CURRENCY_CODE):
+            raise ValidationError({'detail': f'O PaySuite está indisponível para pagamentos em {CURRENCY_CODE}.'})
         if method in TEST_PAYMENT_METHODS and not settings.PAYMENTS_TEST_MODE:
             return Response(
                 {'detail': 'Este método só está disponível em modo de teste.'},

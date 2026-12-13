@@ -67,6 +67,7 @@ class OrderInventoryTests(APITestCase):
     def test_manual_payment_approval_is_repeatable_without_double_stock_movement(self):
         order = self.checkout()
         payment = order.payments.get()
+        self.assertEqual((order.currency, payment.currency), ('EUR', 'EUR'))
         approval_url = f'/api/v1/admin/payments/{payment.pk}/approve-manual/'
         first = self.staff.post(approval_url)
         second = self.staff.post(approval_url)
@@ -132,6 +133,7 @@ class OrderInventoryTests(APITestCase):
         return APIClient().post(PAYSUITE_WEBHOOK_URL, payload, content_type='application/json', HTTP_X_SIGNATURE=signature)
 
     @override_settings(PAYSUITE_WEBHOOK_SECRET=PAYSUITE_SECRET, PAYSUITE_API_TOKEN='fixture-api-token')
+    @patch('store.views.CURRENCY_CODE', 'MZN')
     def test_paysuite_checks_payment_identity_and_preserves_confirmation(self):
         with patch('store.views.create_payment_request', return_value={
             'id': 'paysuite-payment', 'checkout_url': 'https://provider.example/checkout',
@@ -152,6 +154,7 @@ class OrderInventoryTests(APITestCase):
         self.assert_stock(1)
 
     @override_settings(PAYSUITE_WEBHOOK_SECRET=PAYSUITE_SECRET, PAYSUITE_API_TOKEN='fixture-api-token')
+    @patch('store.views.CURRENCY_CODE', 'MZN')
     def test_paysuite_failure_releases_stock_once(self):
         with patch('store.views.create_payment_request', return_value={
             'id': 'paysuite-payment', 'checkout_url': 'https://provider.example/checkout',

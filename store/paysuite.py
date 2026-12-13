@@ -19,13 +19,15 @@ PAYSUITE_METHODS = {
 }
 
 
-def is_paysuite_configured():
-    return bool(settings.PAYSUITE_API_TOKEN and settings.PAYSUITE_WEBHOOK_SECRET and settings.PAYSUITE_WEBHOOK_URL)
+def is_paysuite_configured(currency):
+    return currency == 'MZN' and bool(
+        settings.PAYSUITE_API_TOKEN and settings.PAYSUITE_WEBHOOK_SECRET and settings.PAYSUITE_WEBHOOK_URL
+    )
 
 
 def create_payment_request(payment, order):
-    if not is_paysuite_configured():
-        raise PaySuiteError('O PaySuite ainda não está configurado no servidor.')
+    if not is_paysuite_configured(payment.currency):
+        raise PaySuiteError(f'O PaySuite está indisponível para pagamentos em {payment.currency}.')
 
     payload = {
         'amount': f'{payment.amount:.2f}',
